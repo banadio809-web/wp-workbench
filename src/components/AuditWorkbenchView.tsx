@@ -85,11 +85,13 @@ export const AuditWorkbenchView: React.FC<AuditWorkbenchViewProps> = ({
   const [toolFilter, setToolFilter] = useState<'ALL' | ScannerTool>('ALL');
   const [severityFilter, setSeverityFilter] = useState<'ALL' | FindingSeverity>('ALL');
   const [statusFilter, setStatusFilter] = useState<'ALL' | TriageStatus>('ALL');
+  const [unresolvedOnly, setUnresolvedOnly] = useState(false);
   const [leftTab, setLeftTab] = useState<LeftPaneTab>('findings');
   const [selectedFindingId, setSelectedFindingId] = useState<string | null>(null);
   const [exporting, setExporting] = useState(false);
   const [copiedMd, setCopiedMd] = useState(false);
   const [rescanning, setRescanning] = useState(false);
+  const [verificationError, setVerificationError] = useState<string | null>(null);
 
   // Code navigation + history
   const [activeFilePath, setActiveFilePath] = useState<string>('');
@@ -138,9 +140,21 @@ export const AuditWorkbenchView: React.FC<AuditWorkbenchViewProps> = ({
       if (toolFilter !== 'ALL' && f.tool !== toolFilter) return false;
       if (severityFilter !== 'ALL' && f.severity !== severityFilter) return false;
       if (statusFilter !== 'ALL' && f.triage_status !== statusFilter) return false;
+      if (unresolvedOnly && ['False Positive', 'Confirmed', 'Reported'].includes(f.triage_status)) return false;
       return true;
     });
-  }, [findings, selectedSlug, toolFilter, severityFilter, statusFilter]);
+  }, [findings, selectedSlug, toolFilter, severityFilter, statusFilter, unresolvedOnly]);
+
+  const reviewProgress = useMemo(() => {
+    const resolved = findings.filter((f) =>
+      ['False Positive', 'Confirmed', 'Reported'].includes(f.triage_status)
+    ).length;
+    return {
+      resolved,
+      total: findings.length,
+      percent: findings.length === 0 ? 100 : Math.round((resolved / findings.length) * 100),
+    };
+  }, [findings]);
 
   const selectedFinding = useMemo(() => {
     return findings.find((f) => f.id === selectedFindingId) || null;
@@ -358,6 +372,19 @@ export const AuditWorkbenchView: React.FC<AuditWorkbenchViewProps> = ({
       }
     } finally {
       setSaving(false);
+    }
+  };
+
+  const handleSourceRescan = async () => {
+    if (!onRescanLocalPlugin || !activeSlug || rescanning) return;
+    setRescanning(true);
+    setVerificationError(null);
+    try {
+      await onRescanLocalPlugin(activeSlug);
+    } catch (err) {
+      setVerificationError(err instanceof Error ? err.message : 'Source re-scan failed');
+    } finally {
+      setRescanning(false);
     }
   };
 
@@ -603,6 +630,59 @@ export const AuditWorkbenchView: React.FC<AuditWorkbenchViewProps> = ({
         </div>
       </div>
 
+      {verificationError && (
+        <p role="alert" className="rounded border border-red-200 bg-red-50 px-3 py-2 text-xs text-red-700 dark:border-red-900 dark:bg-red-950/30 dark:text-red-400">
+          {verificationError}
+        </p>
+      )}
+
+      {findings.length > 0 && (
+        <div className="rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 px-4 py-3 space-y-2">
+          <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+            <div className="font-semibold text-slate-800 dark:text-slate-200">
+              Finding review progress
+              <span className="ml-2 font-normal text-slate-500 dark:text-slate-400">
+                {reviewProgress.resolved} / {reviewProgress.total} resolved
+              </span>
+            </div>
+            <div className={reviewProgress.percent >= 90 ? 'font-semibold text-emerald-700 dark:text-emerald-400' : 'font-medium text-amber-700 dark:text-amber-400'}>
+              {reviewProgress.percent}% · target ≥90%
+            </div>
+          </div>
+          <div
+            role="progressbar"
+            aria-label="Finding review completion"
+            aria-valuemin={0}
+            aria-valuemax={100}
+            aria-valuenow={reviewProgress.percent}
+            className="h-2 overflow-hidden rounded-full bg-slate-100 dark:bg-slate-800"
+          >
+            <div
+              className={`h-full rounded-full transition-all ${reviewProgress.percent >= 90 ? 'bg-emerald-500' : 'bg-amber-500'}`}
+              style={{ width: `${reviewProgress.percent}%` }}
+            />
+          </div>
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <p className="text-[11px] text-slate-500 dark:text-slate-400">
+              Resolved means marked False Positive, Confirmed, or Reported. Other findings remain in the review queue.
+            </p>
+            <button
+              type="button"
+              onClick={() => {
+                onChangeSelectedSlug('');
+                setToolFilter('ALL');
+                setSeverityFilter('ALL');
+                setStatusFilter('ALL');
+                setUnresolvedOnly((current) => !current);
+              }}
+              className={`rounded border px-2.5 py-1 text-[11px] font-medium ${unresolvedOnly ? 'border-blue-300 bg-blue-50 text-blue-700 dark:border-blue-800 dark:bg-blue-950/30 dark:text-blue-300' : 'border-slate-300 text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800'}`}
+            >
+              {unresolvedOnly ? 'Show all findings' : `Review unresolved (${findings.length - reviewProgress.resolved})`}
+            </button>
+          </div>
+        </div>
+      )}
+
       {/* Plugin Attack Surface Overview & Evidence Export */}
       {activeSlug && (
         <div className="rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 px-4 py-3 text-xs space-y-2.5">
@@ -651,14 +731,7 @@ export const AuditWorkbenchView: React.FC<AuditWorkbenchViewProps> = ({
                 <button
                   type="button"
                   disabled={rescanning}
-                  onClick={async () => {
-                    setRescanning(true);
-                    try {
-                      await onRescanLocalPlugin(activeSlug);
-                    } finally {
-                      setRescanning(false);
-                    }
-                  }}
+                  onClick={() => void handleSourceRescan()}
                   className="inline-flex items-center gap-1 rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-2.5 py-1 text-[11px] font-medium hover:bg-slate-50 dark:hover:bg-slate-800 disabled:opacity-50 whitespace-nowrap shrink-0"
                   title="Re-run scope-aware PHP & JS static analyzer on indexed files"
                 >
@@ -1186,6 +1259,47 @@ export const AuditWorkbenchView: React.FC<AuditWorkbenchViewProps> = ({
                 </div>
 
                 <p className="text-xs text-slate-700 dark:text-slate-300">{selectedFinding.message}</p>
+
+                <div className="rounded border border-blue-200 dark:border-blue-900 bg-blue-50/60 dark:bg-blue-950/20 px-3 py-2.5 space-y-2">
+                  <div className="text-xs font-semibold text-slate-800 dark:text-slate-200">Verification passes</div>
+                  <p className="text-[11px] text-slate-600 dark:text-slate-400">
+                    Corroborate the source path with static analysis and code tracing. These checks do not send exploit payloads or test a live site.
+                  </p>
+                  <div className="flex flex-wrap gap-1.5">
+                    {onRescanLocalPlugin && filesForSlug.length > 0 && (
+                      <button
+                        type="button"
+                        disabled={rescanning}
+                        onClick={() => void handleSourceRescan()}
+                        className="rounded border border-slate-300 dark:border-slate-700 px-2.5 py-1 text-[11px] font-medium hover:bg-white dark:hover:bg-slate-900 disabled:opacity-50"
+                      >
+                        {rescanning ? 'Re-scanning...' : 'Run static re-scan'}
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => setLeftTab('entrypoints')}
+                      className="rounded border border-slate-300 dark:border-slate-700 px-2.5 py-1 text-[11px] font-medium hover:bg-white dark:hover:bg-slate-900"
+                    >
+                      Inspect entry points
+                    </button>
+                    <button
+                      type="button"
+                      disabled={!enclosingScope || searchBusy}
+                      onClick={() => enclosingScope && void runCrossFileSearch(enclosingScope.name)}
+                      className="rounded border border-slate-300 dark:border-slate-700 px-2.5 py-1 text-[11px] font-medium hover:bg-white dark:hover:bg-slate-900 disabled:opacity-50"
+                    >
+                      Trace enclosing function
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => onOpenImport('report')}
+                      className="rounded border border-slate-300 dark:border-slate-700 px-2.5 py-1 text-[11px] font-medium hover:bg-white dark:hover:bg-slate-900"
+                    >
+                      Add independent scanner report
+                    </button>
+                  </div>
+                </div>
 
                 <div className="flex flex-wrap items-center gap-4 pt-1 text-xs text-slate-700 dark:text-slate-300">
                   <label className="flex items-center gap-1.5 cursor-pointer select-none">

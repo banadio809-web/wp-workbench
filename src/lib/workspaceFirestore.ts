@@ -536,9 +536,14 @@ export async function persistCandidatesAndFindings(
     sourcePaths?: string[];
     wporgMeta?: WpOrgMetadata | null;
     replaceFindingScope?: { slug: string; tool: string };
+    replaceFindingScopes?: Array<{ slug: string; tool: string }>;
   }
 ): Promise<WorkspaceState> {
   const ops: Array<(batch: ReturnType<typeof writeBatch>) => void> = [];
+  const replaceFindingScopes = [
+    ...(options?.replaceFindingScope ? [options.replaceFindingScope] : []),
+    ...(options?.replaceFindingScopes || []),
+  ];
 
   const nextCandidatesMap = new Map<string, CandidatePlugin>();
   for (const c of existingState.candidates) {
@@ -603,12 +608,12 @@ export async function persistCandidatesAndFindings(
   }
 
   const nextFindingsMap = new Map<string, NormalizedFinding>();
+  const incomingFindingIds = new Set(incomingFindings.map((finding) => sanitizeDocId(finding.id)));
   for (const f of existingState.findings) {
     const fId = sanitizeDocId(f.id);
     if (
-      options?.replaceFindingScope &&
-      f.slug === options.replaceFindingScope.slug &&
-      f.tool === options.replaceFindingScope.tool
+      replaceFindingScopes.some((scope) => f.slug === scope.slug && f.tool === scope.tool) &&
+      !incomingFindingIds.has(fId)
     ) {
       ops.push((b) => b.delete(doc(db, 'users', uid, 'findings', fId)));
     } else {
