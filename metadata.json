@@ -1,0 +1,6 @@
+{
+  "name": "WP Plugin Audit Workbench",
+  "description": "Structured static analysis orchestrator, WordPress.org scope verifier, split-pane PHP code reviewer, and triage workbench.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

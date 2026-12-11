@@ -1,0 +1,275 @@
+{
+  "entities": {
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "Private researcher profile isolated to the authenticated owner.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "email": {
+          "type": "string",
+          "minLength": 3,
+          "maxLength": 320
+        },
+        "displayName": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["uid", "email", "displayName", "createdAt", "updatedAt"]
+    },
+    "WorkbenchSettings": {
+      "title": "WorkbenchSettings",
+      "description": "Persistent user settings for desktop toolchain paths and audit preferences.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "toolsDir": { "type": "string", "maxLength": 512 },
+        "prescanScript": { "type": "string", "maxLength": 512 },
+        "techCsvPath": { "type": "string", "maxLength": 512 },
+        "zipDir": { "type": "string", "maxLength": 512 },
+        "outDir": { "type": "string", "maxLength": 512 },
+        "targetPluginDir": { "type": "string", "maxLength": 512 },
+        "skipExcluded": { "type": "boolean" },
+        "preferNoAdmin": { "type": "boolean" },
+        "topN": { "type": "integer" },
+        "phpstanLevel": { "type": "string", "maxLength": 32 },
+        "phpcsStandard": { "type": "string", "maxLength": 128 },
+        "psalmTaintAnalysis": { "type": "boolean" },
+        "semgrepEnabled": { "type": "boolean" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "ownerId",
+        "toolsDir",
+        "prescanScript",
+        "techCsvPath",
+        "zipDir",
+        "outDir",
+        "targetPluginDir",
+        "skipExcluded",
+        "preferNoAdmin",
+        "topN",
+        "phpstanLevel",
+        "phpcsStandard",
+        "psalmTaintAnalysis",
+        "semgrepEnabled",
+        "updatedAt"
+      ]
+    },
+    "CandidatePlugin": {
+      "title": "CandidatePlugin",
+      "description": "Scored WordPress plugin audit candidate combining PHP and Non-PHP prescan telemetry.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "slug": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "plugin_zip": { "type": "string", "maxLength": 256 },
+        "score": { "type": "number" },
+        "categories": { "type": "string", "maxLength": 512 },
+        "high_priv_gate_present": { "type": "boolean" },
+        "entry_points": { "type": "string", "maxLength": 2000 },
+        "high_threat_sinks": { "type": "string", "maxLength": 2000 },
+        "sqli_sinks": { "type": "string", "maxLength": 2000 },
+        "file": { "type": "string", "maxLength": 512 },
+        "line": { "type": "integer" },
+        "triage_status": {
+          "type": "string",
+          "enum": ["New", "Reviewing", "False Positive", "Needs Deeper Trace", "Confirmed", "Reported"]
+        },
+        "version_audited": { "type": "string", "maxLength": 64 },
+        "phpstan_count": { "type": "integer" },
+        "psalm_count": { "type": "integer" },
+        "phpcs_count": { "type": "integer" },
+        "semgrep_count": { "type": "integer" },
+        "has_js": { "type": "boolean" },
+        "has_react": { "type": "boolean" },
+        "has_gutenberg": { "type": "boolean" },
+        "js_file_count": { "type": "integer" },
+        "js_sink_count": { "type": "integer" },
+        "tech_evidence": { "type": "string", "maxLength": 1000 },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "ownerId",
+        "id",
+        "slug",
+        "plugin_zip",
+        "score",
+        "categories",
+        "high_priv_gate_present",
+        "entry_points",
+        "high_threat_sinks",
+        "sqli_sinks",
+        "file",
+        "line",
+        "triage_status",
+        "has_js",
+        "has_react",
+        "has_gutenberg",
+        "js_file_count",
+        "js_sink_count",
+        "tech_evidence",
+        "updatedAt"
+      ]
+    },
+    "NormalizedFinding": {
+      "title": "NormalizedFinding",
+      "description": "Normalized static or prescan finding with manual triage checklist and researcher notes.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "slug": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "tool": {
+          "type": "string",
+          "enum": ["pyprescan", "js_prescan", "phpstan", "psalm", "phpcs", "semgrep"]
+        },
+        "severity": {
+          "type": "string",
+          "enum": ["high", "medium", "low", "info"]
+        },
+        "file_path": { "type": "string", "maxLength": 512 },
+        "line": { "type": "integer" },
+        "rule_id": { "type": "string", "maxLength": 256 },
+        "message": { "type": "string", "maxLength": 4000 },
+        "snippet": { "type": "string", "maxLength": 2000 },
+        "triage_status": {
+          "type": "string",
+          "enum": ["New", "Reviewing", "False Positive", "Needs Deeper Trace", "Confirmed", "Reported"]
+        },
+        "checklist": { "type": "object" },
+        "notes": { "type": "string", "maxLength": 8000 },
+        "updated_at": { "type": "string", "maxLength": 64 },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "ownerId",
+        "id",
+        "slug",
+        "tool",
+        "severity",
+        "file_path",
+        "line",
+        "rule_id",
+        "message",
+        "snippet",
+        "triage_status",
+        "checklist",
+        "notes",
+        "updated_at",
+        "updatedAt"
+      ]
+    },
+    "WpOrgMetadata": {
+      "title": "WpOrgMetadata",
+      "description": "Cached WordPress.org Plugin Info API 1.2 scope metadata.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "slug": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "name": { "type": "string", "maxLength": 256 },
+        "status": {
+          "type": "string",
+          "enum": ["active", "closed", "not_found"]
+        },
+        "active_installs": { "type": "integer" },
+        "version": { "type": "string", "maxLength": 64 },
+        "last_updated": { "type": "string", "maxLength": 64 },
+        "tested": { "type": "string", "maxLength": 64 },
+        "requires_php": { "type": "string", "maxLength": 64 },
+        "fetched_at": { "type": "string", "maxLength": 64 },
+        "error_message": { "type": "string", "maxLength": 256 },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerId", "slug", "status", "fetched_at", "updatedAt"]
+    },
+    "PluginSourceManifest": {
+      "title": "PluginSourceManifest",
+      "description": "Indexed source file list manifest for a scanned plugin slug.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "slug": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "files": { "type": "array" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerId", "slug", "files", "updatedAt"]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserProfile" },
+      "description": "Owner-only user profile document storing verified identity metadata."
+    },
+    "/users/{userId}/settings/{settingId}": {
+      "schema": { "$ref": "#/entities/WorkbenchSettings" },
+      "description": "User-scoped workbench configuration settings."
+    },
+    "/users/{userId}/candidates/{candidateId}": {
+      "schema": { "$ref": "#/entities/CandidatePlugin" },
+      "description": "User-scoped WordPress plugin candidates."
+    },
+    "/users/{userId}/findings/{findingId}": {
+      "schema": { "$ref": "#/entities/NormalizedFinding" },
+      "description": "User-scoped normalized audit findings and triage checklists."
+    },
+    "/users/{userId}/wporg/{wporgId}": {
+      "schema": { "$ref": "#/entities/WpOrgMetadata" },
+      "description": "User-scoped WordPress.org Plugin API metadata cache."
+    },
+    "/users/{userId}/sources/{sourceId}": {
+      "schema": { "$ref": "#/entities/PluginSourceManifest" },
+      "description": "User-scoped plugin indexed source file manifest."
+    }
+  }
+}

@@ -1,0 +1,102 @@
+#!/usr/bin/env python3
+import csv
+import json
+import re
+from pathlib import Path
+
+CANDIDATES_JSON = Path(r"C:\Users\ACER\Desktop\wp_scan_out\candidates.json")
+TECH_CSV = Path(r"C:\Users\ACER\Desktop\phptools\plugin_tech_scan.csv")
+EXTRACTED_DIR = Path(r"C:\Users\ACER\Desktop\wp_scan_out\extracted")
+OUT_CSV = Path(r"C:\Users\ACER\Desktop\wp_scan_out\non_php_leads.csv")
+
+JS_PATTERNS = {
+    "DOM_DANGEROUS_SET_HTML": re.compile(r"\bdangerouslySetInnerHTML\b"),
+    "DOM_INNER_HTML": re.compile(r"\b(?:innerHTML|outerHTML|insertAdjacentHTML)\s*="),
+    "DOM_DOCUMENT_WRITE": re.compile(r"\bdocument\.write\s*\("),
+    "POST_MESSAGE_LISTENER": re.compile(r"addEventListener\s*\(\s*['\"]message['\"]"),
+    "OPEN_REDIRECT_SINK": re.compile(r"\b(?:window\.location|location)\s*(?:\.\s*href\s*=|\.assign\s*\(|\.replace\s*\()"),
+    "LOCAL_STORAGE_SECRET": re.compile(r"\b(?:localStorage|sessionStorage)\.(?:setItem|getItem)\s*\("),
+}
+
+
+def load_tech_map(csv_path: Path) -> dict[str, dict]:
+    tech_by_zip: dict[str, dict] = {}
+    if not csv_path.is_file():
+        return tech_by_zip
+    with csv_path.open("r", encoding="utf-8", errors="ignore", newline="") as f:
+        for row in csv.DictReader(f):
+            zname = (row.get("plugin_zip") or "").strip()
+            if zname:
+                tech_by_zip[zname] = row
+    return tech_by_zip
+
+
+def scan_js_files(plugin_dir: Path) -> list[tuple[str, str, int]]:
+    hits: list[tuple[str, str, int]] = []
+    if not plugin_dir.is_dir():
+        return hits
+    for js_file in plugin_dir.rglob("*.js"):
+        # Skip common minified/vendor bundles if desired, or keep all .js for thoroughness
+        if ".min.js" in js_file.name.lower():
+            continue
+        try:
+            text = js_file.read_text(encoding="utf-8", errors="ignore")
+        except OSError:
+            continue
+        for idx, line in enumerate(text.splitlines(), start=1):
+            for label, pat in JS_PATTERNS.items():
+                if pat.search(line):
+                    hits.append((label, str(js_file.relative_to(plugin_dir)), idx))
+    return hits
+
+
+def main() -> None:
+    if not CANDIDATES_JSON.is_file():
+        print(f"Missing {CANDIDATES_JSON}")
+        return
+
+    candidates = json.loads(CANDIDATES_JSON.read_text(encoding="utf-8"))
+    tech_map = load_tech_map(TECH_CSV)
+
+    seen_zips: set[str] = set()
+    rows_out: list[dict] = []
+
+    for item in candidates:
+        zname = str(item.get("plugin_zip", "")).strip()
+        if not zname or zname in seen_zips:
+            continue
+        seen_zips.add(zname)
+
+        slug = Path(zname).stem
+        trow = tech_map.get(zname, {})
+        plugin_dir = EXTRACTED_DIR / slug
+        js_hits = scan_js_files(plugin_dir)
+
+        if js_hits or str(trow.get("has_react", "")).lower() == "true" or str(trow.get("has_gutenberg", "")).lower() == "true":
+            rows_out.append({
+                "plugin_zip": zname,
+                "php_score": item.get("score", 0),
+                "categories": item.get("categories", ""),
+                "has_js": trow.get("has_js", ""),
+                "has_react": trow.get("has_react", ""),
+                "has_gutenberg": trow.get("has_gutenberg", ""),
+                "js_file_count": trow.get("js_file_count", ""),
+                "js_sink_count": len(js_hits),
+                "js_sinks_sample": "; ".join(f"{lbl} ({fp}:{ln})" for lbl, fp, ln in js_hits[:8]),
+            })
+
+    OUT_CSV.parent.mkdir(parents=True, exist_ok=True)
+    fieldnames = [
+        "plugin_zip", "php_score", "categories", "has_js", "has_react",
+        "has_gutenberg", "js_file_count", "js_sink_count", "js_sinks_sample"
+    ]
+    with OUT_CSV.open("w", encoding="utf-8", newline="") as f:
+        writer = csv.DictWriter(f, fieldnames=fieldnames)
+        writer.writeheader()
+        writer.writerows(rows_out)
+
+    print(f"Wrote {len(rows_out)} non-PHP lead rows to {OUT_CSV}")
+
+
+if __name__ == "__main__":
+    main()

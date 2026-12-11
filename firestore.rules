@@ -1,0 +1,345 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerifiedUser() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isOwner(userId) {
+      return isSignedIn() && request.auth.uid == userId;
+    }
+
+    function isValidTriageStatus(status) {
+      return status is string && status.size() <= 32 && status in [
+        'New',
+        'Reviewing',
+        'False Positive',
+        'Needs Deeper Trace',
+        'Confirmed',
+        'Reported'
+      ];
+    }
+
+    function isOptionalNonNegInt(val) {
+      return val == null || (val is int && val >= 0 && val <= 1000000000);
+    }
+
+    function isOptionalShortString(val, maxLen) {
+      return val == null || (val is string && val.size() <= maxLen);
+    }
+
+    function isValidUserProfile(data, userId) {
+      return data.keys().hasAll(['uid', 'email', 'displayName', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['uid', 'email', 'displayName', 'createdAt', 'updatedAt'])
+        && isValidId(data.uid)
+        && data.uid == userId
+        && data.email is string && data.email.size() >= 3 && data.email.size() <= 320
+        && data.displayName is string && data.displayName.size() <= 128
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidSettings(data, userId) {
+      return data.keys().hasAll([
+          'ownerId', 'toolsDir', 'prescanScript', 'techCsvPath', 'zipDir', 'outDir',
+          'targetPluginDir', 'skipExcluded', 'preferNoAdmin', 'topN', 'phpstanLevel',
+          'phpcsStandard', 'psalmTaintAnalysis', 'semgrepEnabled', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId', 'toolsDir', 'prescanScript', 'techCsvPath', 'zipDir', 'outDir',
+          'targetPluginDir', 'skipExcluded', 'preferNoAdmin', 'topN', 'phpstanLevel',
+          'phpcsStandard', 'psalmTaintAnalysis', 'semgrepEnabled', 'updatedAt'
+        ])
+        && isValidId(data.ownerId)
+        && data.ownerId == userId
+        && data.toolsDir is string && data.toolsDir.size() <= 512
+        && data.prescanScript is string && data.prescanScript.size() <= 512
+        && data.techCsvPath is string && data.techCsvPath.size() <= 512
+        && data.zipDir is string && data.zipDir.size() <= 512
+        && data.outDir is string && data.outDir.size() <= 512
+        && data.targetPluginDir is string && data.targetPluginDir.size() <= 512
+        && data.skipExcluded is bool
+        && data.preferNoAdmin is bool
+        && data.topN is int && data.topN >= 1 && data.topN <= 500
+        && data.phpstanLevel is string && data.phpstanLevel.size() <= 32
+        && data.phpcsStandard is string && data.phpcsStandard.size() <= 128
+        && data.psalmTaintAnalysis is bool
+        && data.semgrepEnabled is bool
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidCandidate(data, userId, candidateId) {
+      return data.keys().hasAll([
+          'ownerId', 'id', 'slug', 'plugin_zip', 'score', 'categories',
+          'high_priv_gate_present', 'entry_points', 'high_threat_sinks', 'sqli_sinks',
+          'file', 'line', 'triage_status', 'has_js', 'has_react', 'has_gutenberg',
+          'js_file_count', 'js_sink_count', 'tech_evidence', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId', 'id', 'slug', 'plugin_zip', 'score', 'categories',
+          'high_priv_gate_present', 'entry_points', 'high_threat_sinks', 'sqli_sinks',
+          'file', 'line', 'triage_status', 'version_audited', 'phpstan_count', 'psalm_count',
+          'phpcs_count', 'semgrep_count', 'has_js', 'has_react', 'has_gutenberg',
+          'js_file_count', 'js_sink_count', 'tech_evidence', 'updatedAt'
+        ])
+        && isValidId(data.ownerId)
+        && data.ownerId == userId
+        && isValidId(data.id)
+        && data.id == candidateId
+        && data.slug is string && data.slug.size() >= 1 && data.slug.size() <= 128
+        && data.plugin_zip is string && data.plugin_zip.size() <= 256
+        && data.score is number && data.score >= 0 && data.score <= 1000
+        && data.categories is string && data.categories.size() <= 512
+        && data.high_priv_gate_present is bool
+        && data.entry_points is string && data.entry_points.size() <= 2000
+        && data.high_threat_sinks is string && data.high_threat_sinks.size() <= 2000
+        && data.sqli_sinks is string && data.sqli_sinks.size() <= 2000
+        && data.file is string && data.file.size() <= 512
+        && data.line is int && data.line >= 0 && data.line <= 1000000
+        && isValidTriageStatus(data.triage_status)
+        && isOptionalShortString(data.get('version_audited', null), 64)
+        && isOptionalNonNegInt(data.get('phpstan_count', null))
+        && isOptionalNonNegInt(data.get('psalm_count', null))
+        && isOptionalNonNegInt(data.get('phpcs_count', null))
+        && isOptionalNonNegInt(data.get('semgrep_count', null))
+        && data.has_js is bool
+        && data.has_react is bool
+        && data.has_gutenberg is bool
+        && data.js_file_count is int && data.js_file_count >= 0 && data.js_file_count <= 100000
+        && data.js_sink_count is int && data.js_sink_count >= 0 && data.js_sink_count <= 100000
+        && data.tech_evidence is string && data.tech_evidence.size() <= 1000
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidChecklist(c) {
+      return c is map
+        && c.keys().hasAll(['authGate', 'capabilityCheck', 'nonceCheck', 'sanitization'])
+        && c.keys().hasOnly(['authGate', 'capabilityCheck', 'nonceCheck', 'sanitization'])
+        && c.authGate is bool
+        && c.capabilityCheck is bool
+        && c.nonceCheck is bool
+        && c.sanitization is bool;
+    }
+
+    function isValidFinding(data, userId, findingId) {
+      return data.keys().hasAll([
+          'ownerId', 'id', 'slug', 'tool', 'severity', 'file_path', 'line',
+          'rule_id', 'message', 'snippet', 'triage_status', 'checklist',
+          'notes', 'updated_at', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId', 'id', 'slug', 'tool', 'severity', 'file_path', 'line',
+          'rule_id', 'message', 'snippet', 'triage_status', 'checklist',
+          'notes', 'updated_at', 'updatedAt'
+        ])
+        && isValidId(data.ownerId)
+        && data.ownerId == userId
+        && isValidId(data.id)
+        && data.id == findingId
+        && data.slug is string && data.slug.size() >= 1 && data.slug.size() <= 128
+        && data.tool is string && data.tool.size() <= 32 && data.tool in ['pyprescan', 'js_prescan', 'phpstan', 'psalm', 'phpcs', 'semgrep']
+        && data.severity is string && data.severity.size() <= 16 && data.severity in ['high', 'medium', 'low', 'info']
+        && data.file_path is string && data.file_path.size() <= 512
+        && data.line is int && data.line >= 1 && data.line <= 1000000
+        && data.rule_id is string && data.rule_id.size() <= 256
+        && data.message is string && data.message.size() <= 4000
+        && data.snippet is string && data.snippet.size() <= 2000
+        && isValidTriageStatus(data.triage_status)
+        && isValidChecklist(data.checklist)
+        && data.notes is string && data.notes.size() <= 8000
+        && data.updated_at is string && data.updated_at.size() <= 64
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidWpOrg(data, userId) {
+      return data.keys().hasAll(['ownerId', 'slug', 'status', 'active_installs', 'fetched_at', 'updatedAt'])
+        && data.keys().hasOnly([
+          'ownerId', 'slug', 'name', 'status', 'active_installs', 'version',
+          'last_updated', 'tested', 'requires_php', 'fetched_at', 'error_message', 'updatedAt'
+        ])
+        && isValidId(data.ownerId)
+        && data.ownerId == userId
+        && data.slug is string && data.slug.size() >= 1 && data.slug.size() <= 128
+        && isOptionalShortString(data.get('name', null), 256)
+        && data.status is string && data.status.size() <= 32 && data.status in ['active', 'closed', 'not_found']
+        && isOptionalNonNegInt(data.active_installs)
+        && isOptionalShortString(data.get('version', null), 64)
+        && isOptionalShortString(data.get('last_updated', null), 64)
+        && isOptionalShortString(data.get('tested', null), 64)
+        && isOptionalShortString(data.get('requires_php', null), 64)
+        && data.fetched_at is string && data.fetched_at.size() <= 64
+        && isOptionalShortString(data.get('error_message', null), 256)
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidSourceManifest(data, userId) {
+      return data.keys().hasAll(['ownerId', 'slug', 'files', 'updatedAt'])
+        && data.keys().hasOnly(['ownerId', 'slug', 'files', 'updatedAt'])
+        && isValidId(data.ownerId)
+        && data.ownerId == userId
+        && data.slug is string && data.slug.size() >= 1 && data.slug.size() <= 128
+        && data.files is list
+        && data.files.size() <= 450
+        && (data.files.size() == 0 || (data.files[0] is string && data.files[0].size() <= 512))
+        && data.updatedAt is timestamp;
+    }
+
+    match /users/{userId} {
+      allow get: if isOwner(userId) && isValidId(userId);
+      allow list: if false;
+      allow create: if isOwner(userId)
+        && isVerifiedUser()
+        && isValidId(userId)
+        && isValidUserProfile(incoming(), userId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isOwner(userId)
+        && isVerifiedUser()
+        && isValidId(userId)
+        && isValidUserProfile(incoming(), userId)
+        && incoming().uid == existing().uid
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['email', 'displayName', 'updatedAt']);
+      allow delete: if false;
+
+      match /settings/{settingId} {
+        allow get: if isOwner(userId) && isValidId(settingId) && settingId == 'workbench';
+        allow list: if isOwner(userId) && resource.data.ownerId == request.auth.uid;
+        allow create: if isOwner(userId)
+          && isVerifiedUser()
+          && isValidId(settingId)
+          && settingId == 'workbench'
+          && isValidSettings(incoming(), userId)
+          && incoming().updatedAt == request.time;
+        allow update: if isOwner(userId)
+          && isVerifiedUser()
+          && isValidId(settingId)
+          && settingId == 'workbench'
+          && isValidSettings(incoming(), userId)
+          && incoming().ownerId == existing().ownerId
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly([
+            'toolsDir', 'prescanScript', 'techCsvPath', 'zipDir', 'outDir',
+            'targetPluginDir', 'skipExcluded', 'preferNoAdmin', 'topN', 'phpstanLevel',
+            'phpcsStandard', 'psalmTaintAnalysis', 'semgrepEnabled', 'updatedAt'
+          ]);
+        allow delete: if isOwner(userId) && isVerifiedUser() && isValidId(settingId);
+      }
+
+      match /candidates/{candidateId} {
+        allow get: if isOwner(userId) && isValidId(candidateId);
+        allow list: if isOwner(userId) && resource.data.ownerId == request.auth.uid;
+        allow create: if isOwner(userId)
+          && isVerifiedUser()
+          && isValidId(candidateId)
+          && isValidCandidate(incoming(), userId, candidateId)
+          && incoming().updatedAt == request.time;
+        allow update: if isOwner(userId)
+          && isVerifiedUser()
+          && isValidId(candidateId)
+          && isValidCandidate(incoming(), userId, candidateId)
+          && incoming().ownerId == existing().ownerId
+          && incoming().id == existing().id
+          && incoming().updatedAt == request.time
+          && (
+            incoming().diff(existing()).affectedKeys().hasOnly(['triage_status', 'updatedAt']) ||
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'slug', 'plugin_zip', 'score', 'categories', 'high_priv_gate_present',
+              'entry_points', 'high_threat_sinks', 'sqli_sinks', 'file', 'line',
+              'version_audited', 'phpstan_count', 'psalm_count', 'phpcs_count',
+              'semgrep_count', 'has_js', 'has_react', 'has_gutenberg',
+              'js_file_count', 'js_sink_count', 'tech_evidence', 'updatedAt'
+            ])
+          );
+        allow delete: if isOwner(userId) && isVerifiedUser() && isValidId(candidateId);
+      }
+
+      match /findings/{findingId} {
+        allow get: if isOwner(userId) && isValidId(findingId);
+        allow list: if isOwner(userId) && resource.data.ownerId == request.auth.uid;
+        allow create: if isOwner(userId)
+          && isVerifiedUser()
+          && isValidId(findingId)
+          && isValidFinding(incoming(), userId, findingId)
+          && incoming().updatedAt == request.time;
+        allow update: if isOwner(userId)
+          && isVerifiedUser()
+          && isValidId(findingId)
+          && isValidFinding(incoming(), userId, findingId)
+          && incoming().ownerId == existing().ownerId
+          && incoming().id == existing().id
+          && incoming().updatedAt == request.time
+          && (
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'triage_status', 'checklist', 'notes', 'updated_at', 'updatedAt'
+            ]) ||
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'severity', 'file_path', 'line', 'rule_id', 'message', 'snippet', 'updated_at', 'updatedAt'
+            ])
+          );
+        allow delete: if isOwner(userId) && isVerifiedUser() && isValidId(findingId);
+      }
+
+      match /wporg/{wporgId} {
+        allow get: if isOwner(userId) && isValidId(wporgId);
+        allow list: if isOwner(userId) && resource.data.ownerId == request.auth.uid;
+        allow create: if isOwner(userId)
+          && isVerifiedUser()
+          && isValidId(wporgId)
+          && isValidWpOrg(incoming(), userId)
+          && incoming().updatedAt == request.time;
+        allow update: if isOwner(userId)
+          && isVerifiedUser()
+          && isValidId(wporgId)
+          && isValidWpOrg(incoming(), userId)
+          && incoming().ownerId == existing().ownerId
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly([
+            'slug', 'name', 'status', 'active_installs', 'version',
+            'last_updated', 'tested', 'requires_php', 'fetched_at', 'error_message', 'updatedAt'
+          ]);
+        allow delete: if isOwner(userId) && isVerifiedUser() && isValidId(wporgId);
+      }
+
+      match /sources/{sourceId} {
+        allow get: if isOwner(userId) && isValidId(sourceId);
+        allow list: if isOwner(userId) && resource.data.ownerId == request.auth.uid;
+        allow create: if isOwner(userId)
+          && isVerifiedUser()
+          && isValidId(sourceId)
+          && isValidSourceManifest(incoming(), userId)
+          && incoming().updatedAt == request.time;
+        allow update: if isOwner(userId)
+          && isVerifiedUser()
+          && isValidId(sourceId)
+          && isValidSourceManifest(incoming(), userId)
+          && incoming().ownerId == existing().ownerId
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly(['slug', 'files', 'updatedAt']);
+        allow delete: if isOwner(userId) && isVerifiedUser() && isValidId(sourceId);
+      }
+    }
+  }
+}
