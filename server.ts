@@ -4,6 +4,10 @@ import path from 'node:path';
 import JSZip from 'jszip';
 import { createServer as createViteServer } from 'vite';
 import {
+  analyzePluginCodebase,
+  searchFilesMap,
+} from './server/analyzer.ts';
+import {
   extractWpOrgSlug,
   normalizeSlug,
   parseCandidatesJson,
@@ -15,7 +19,12 @@ import {
   scanPhpFilesForCandidates,
 } from './server/parsers.ts';
 import { getModularPythonPackageFiles } from './server/pythonPackage.ts';
-import { readPluginSourceFile, savePluginSources } from './server/store.ts';
+import {
+  listStagedLocalPlugins,
+  loadPluginSourcesMap,
+  readPluginSourceFile,
+  savePluginSources,
+} from './server/store.ts';
 import { fetchWpOrgBatch, fetchWpOrgPluginInfo } from './server/wporgClient.ts';
 
 const PORT = 3000;
@@ -98,7 +107,7 @@ async function startServer(): Promise<void> {
       }
 
       const savedPaths = await savePluginSources(slug, allSavedFiles);
-      const { candidate, findings } = scanPhpFilesForCandidates(slug, filename, phpFiles, nonPhpFiles);
+      const { candidate, findings, analysis } = analyzePluginCodebase(slug, filename, phpFiles, nonPhpFiles);
       const wpMeta = await fetchWpOrgPluginInfo(slug);
 
       res.json({
@@ -108,6 +117,7 @@ async function startServer(): Promise<void> {
         findingsCount: findings.length,
         candidate,
         findings,
+        analysis,
         wporg: wpMeta,
       });
     } catch (err: any) {
@@ -147,7 +157,7 @@ async function startServer(): Promise<void> {
       }
 
       const savedPaths = await savePluginSources(slug, allFiles);
-      const { candidate, findings } = scanPhpFilesForCandidates(slug, `${slug}.zip`, phpFiles, nonPhpFiles);
+      const { candidate, findings, analysis } = analyzePluginCodebase(slug, `${slug}.zip`, phpFiles, nonPhpFiles);
 
       res.json({
         slug,
@@ -156,9 +166,97 @@ async function startServer(): Promise<void> {
         findingsCount: findings.length,
         candidate,
         findings,
+        analysis,
       });
     } catch (err: any) {
       res.status(500).json({ error: err?.message || 'Failed to upload PHP files' });
+    }
+  });
+
+  // 2b. Discover and scan plugins already staged in .workbench_data/sources/
+  app.get('/api/sources/local-plugins', async (_req, res) => {
+    try {
+      const plugins = await listStagedLocalPlugins();
+      res.json({ plugins });
+    } catch (err: any) {
+      res.status(500).json({ error: err?.message || 'Failed to list staged plugins' });
+    }
+  });
+
+  app.post('/api/plugins/scan-local', async (req, res) => {
+    try {
+      const { slug: rawSlug, fetchWpOrg } = req.body || {};
+      if (typeof rawSlug !== 'string' || !rawSlug.trim()) {
+        res.status(400).json({ error: 'slug is required' });
+        return;
+      }
+      const loaded = await loadPluginSourcesMap(rawSlug);
+      if (!loaded) {
+        res.status(404).json({ error: 'Plugin source directory not found on disk' });
+        return;
+      }
+      const { candidate, findings, analysis } = analyzePluginCodebase(
+        loaded.slug,
+        `${loaded.slug}.zip`,
+        loaded.phpFiles,
+        loaded.nonPhpFiles
+      );
+      const wporg = fetchWpOrg ? await fetchWpOrgPluginInfo(loaded.slug) : null;
+
+      res.json({
+        slug: loaded.slug,
+        filesIndexed: loaded.savedPaths.length,
+        savedPaths: loaded.savedPaths,
+        findingsCount: findings.length,
+        candidate,
+        findings,
+        analysis,
+        wporg,
+      });
+    } catch (err: any) {
+      res.status(500).json({ error: err?.message || 'Failed to scan local plugin directory' });
+    }
+  });
+
+  // 2c. Deep attack-surface profiler for an indexed plugin
+  app.get('/api/plugins/:slug/analyze', async (req, res) => {
+    try {
+      const loaded = await loadPluginSourcesMap(req.params.slug);
+      if (!loaded) {
+        res.status(404).json({ error: 'Plugin source files not indexed on disk' });
+        return;
+      }
+      const { analysis } = analyzePluginCodebase(
+        loaded.slug,
+        `${loaded.slug}.zip`,
+        loaded.phpFiles,
+        loaded.nonPhpFiles
+      );
+      res.json({ analysis, savedPaths: loaded.savedPaths });
+    } catch (err: any) {
+      res.status(500).json({ error: err?.message || 'Failed to analyze plugin attack surface' });
+    }
+  });
+
+  // 2d. Cross-file code search for an indexed plugin
+  app.get('/api/sources/:slug/search', async (req, res) => {
+    try {
+      const q = typeof req.query.q === 'string' ? req.query.q : '';
+      const includeVendor = req.query.includeVendor === 'true';
+      const caseSensitive = req.query.caseSensitive === 'true';
+      if (!q.trim()) {
+        res.json({ slug: normalizeSlug(req.params.slug), query: q, matches: [] });
+        return;
+      }
+      const loaded = await loadPluginSourcesMap(req.params.slug);
+      if (!loaded) {
+        res.status(404).json({ error: 'Plugin source files not indexed on disk' });
+        return;
+      }
+      const matches = searchFilesMap(loaded.allFiles, q, { includeVendor, caseSensitive });
+      res.json({ slug: loaded.slug, query: q, matches });
+    } catch (err: any) {
+      res.status(500).json({ error: err?.message || 'Search failed' });
     }
   });
 

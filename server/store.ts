@@ -132,6 +132,93 @@ export async function readPluginSourceFile(
   }
 }
 
+const SCANNABLE_PHP_EXT_RE = /\.(?:php|inc|phtml)$/i;
+const SCANNABLE_NON_PHP_EXT_RE = /\.(?:js|jsx|ts|tsx|mjs|json)$/i;
+const INDEXABLE_TEXT_EXT_RE = /\.(?:php|inc|phtml|js|jsx|ts|tsx|mjs|json|txt|md)$/i;
+
+async function walkPluginDirectory(
+  rootDir: string,
+  currentDir: string,
+  relPrefix: string,
+  outPaths: string[],
+  maxFiles: number
+): Promise<void> {
+  if (outPaths.length >= maxFiles) return;
+  const entries = await fs.readdir(currentDir, { withFileTypes: true }).catch(() => []);
+  entries.sort((a, b) => a.name.localeCompare(b.name));
+  for (const entry of entries) {
+    if (outPaths.length >= maxFiles) break;
+    if (entry.name === 'node_modules' || entry.name === '.git' || entry.name === '.svn') {
+      continue;
+    }
+    const nextRel = relPrefix ? `${relPrefix}/${entry.name}` : entry.name;
+    const fullPath = path.join(currentDir, entry.name);
+    if (entry.isDirectory()) {
+      await walkPluginDirectory(rootDir, fullPath, nextRel, outPaths, maxFiles);
+    } else if (entry.isFile() && INDEXABLE_TEXT_EXT_RE.test(entry.name)) {
+      outPaths.push(nextRel);
+    }
+  }
+}
+
+export async function listStagedLocalPlugins(): Promise<Array<{ slug: string; fileCount: number }>> {
+  await ensureDataDirs();
+  const entries = await fs.readdir(SOURCES_ROOT, { withFileTypes: true }).catch(() => []);
+  const out: Array<{ slug: string; fileCount: number }> = [];
+  for (const entry of entries) {
+    if (!entry.isDirectory()) continue;
+    const slugDir = path.join(SOURCES_ROOT, entry.name);
+    const paths: string[] = [];
+    await walkPluginDirectory(slugDir, slugDir, '', paths, 450);
+    if (paths.length > 0) {
+      out.push({ slug: entry.name, fileCount: paths.length });
+    }
+  }
+  return out.sort((a, b) => a.slug.localeCompare(b.slug));
+}
+
+export async function loadPluginSourcesMap(rawSlug: string): Promise<{
+  slug: string;
+  phpFiles: Record<string, string>;
+  nonPhpFiles: Record<string, string>;
+  allFiles: Record<string, string>;
+  savedPaths: string[];
+} | null> {
+  const { slug, dir: slugDir } = resolveSlugDir(rawSlug);
+  const stat = await fs.stat(slugDir).catch(() => null);
+  if (!stat || !stat.isDirectory()) return null;
+
+  const relPaths: string[] = [];
+  await walkPluginDirectory(slugDir, slugDir, '', relPaths, 450);
+  if (relPaths.length === 0) return null;
+
+  const phpFiles: Record<string, string> = {};
+  const nonPhpFiles: Record<string, string> = {};
+  const allFiles: Record<string, string> = {};
+
+  for (const rel of relPaths) {
+    const abs = path.join(slugDir, rel);
+    const fStat = await fs.stat(abs).catch(() => null);
+    if (!fStat || fStat.size > 512 * 1024) continue;
+    const text = await fs.readFile(abs, 'utf-8').catch(() => null);
+    if (text === null) continue;
+    allFiles[rel] = text;
+    if (SCANNABLE_PHP_EXT_RE.test(rel)) {
+      phpFiles[rel] = text;
+    } else if (SCANNABLE_NON_PHP_EXT_RE.test(rel)) {
+      nonPhpFiles[rel] = text;
+    }
+  }
+
+  return {
+    slug,
+    phpFiles,
+    nonPhpFiles,
+    allFiles,
+    savedPaths: Object.keys(allFiles).sort(),
+  };
+}
+
 export async function mergeFindings(
   incoming: NormalizedFinding[],
   replaceSlugTool?: { slug: string; tool: string }

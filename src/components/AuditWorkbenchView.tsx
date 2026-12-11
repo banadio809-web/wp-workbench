@@ -1,19 +1,32 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
-import { Check, Code2, Download, FileText, Save } from 'lucide-react';
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import {
+  Check,
+  Copy,
+  Download,
+  RefreshCw,
+  Save,
+  Search,
+  ShieldAlert,
+} from 'lucide-react';
 import {
   buildEvidenceBundle,
   formatEvidenceAsMarkdown,
   triggerFileDownload,
 } from '../lib/evidenceExport.ts';
+import { getRemediationGuide } from '../lib/remediation.ts';
 import { aggregateTechForSlug, getStackWorkflowPlaybook } from '../lib/techStack.ts';
 import type {
   CandidatePlugin,
+  FindingSeverity,
   NormalizedFinding,
+  PluginAnalysisResult,
+  PluginSearchMatch,
   ScannerTool,
   TriageChecklist,
   TriageStatus,
   WpOrgMetadata,
 } from '../types.ts';
+import { CodeViewer } from './CodeViewer.tsx';
 
 interface AuditWorkbenchViewProps {
   candidates?: CandidatePlugin[];
@@ -29,6 +42,7 @@ interface AuditWorkbenchViewProps {
     notes: string
   ) => Promise<void>;
   onOpenImport: (mode: 'folder' | 'zip' | 'report') => void;
+  onRescanLocalPlugin?: (slug: string) => Promise<void>;
 }
 
 const TRIAGE_STATUSES: TriageStatus[] = [
@@ -40,7 +54,22 @@ const TRIAGE_STATUSES: TriageStatus[] = [
   'Reported',
 ];
 
-const TOOLS: Array<'ALL' | ScannerTool> = ['ALL', 'pyprescan', 'js_prescan', 'phpstan', 'psalm', 'phpcs', 'semgrep'];
+const TOOLS: Array<'ALL' | ScannerTool> = [
+  'ALL',
+  'pyprescan',
+  'js_prescan',
+  'phpstan',
+  'psalm',
+  'phpcs',
+  'semgrep',
+];
+
+type LeftPaneTab = 'findings' | 'entrypoints' | 'functions' | 'search';
+
+interface NavLocation {
+  file: string;
+  line: number;
+}
 
 export const AuditWorkbenchView: React.FC<AuditWorkbenchViewProps> = ({
   candidates = [],
@@ -51,16 +80,34 @@ export const AuditWorkbenchView: React.FC<AuditWorkbenchViewProps> = ({
   onChangeSelectedSlug,
   onSaveTriage,
   onOpenImport,
+  onRescanLocalPlugin,
 }) => {
   const [toolFilter, setToolFilter] = useState<'ALL' | ScannerTool>('ALL');
+  const [severityFilter, setSeverityFilter] = useState<'ALL' | FindingSeverity>('ALL');
   const [statusFilter, setStatusFilter] = useState<'ALL' | TriageStatus>('ALL');
+  const [leftTab, setLeftTab] = useState<LeftPaneTab>('findings');
   const [selectedFindingId, setSelectedFindingId] = useState<string | null>(null);
   const [exporting, setExporting] = useState(false);
+  const [copiedMd, setCopiedMd] = useState(false);
+  const [rescanning, setRescanning] = useState(false);
+
+  // Code navigation + history
   const [activeFilePath, setActiveFilePath] = useState<string>('');
   const [highlightLine, setHighlightLine] = useState<number>(1);
+  const [navHistory, setNavHistory] = useState<NavLocation[]>([]);
+  const [navCursor, setNavCursor] = useState<number>(-1);
   const [fileContent, setFileContent] = useState<string | null>(null);
   const [fileLoading, setFileLoading] = useState(false);
   const [fileError, setFileError] = useState<string | null>(null);
+
+  // Live attack-surface analysis & cross-file search
+  const [analysis, setAnalysis] = useState<PluginAnalysisResult | null>(null);
+  const [analysisLoading, setAnalysisLoading] = useState(false);
+  const [diskFilesForSlug, setDiskFilesForSlug] = useState<string[]>([]);
+  const [globalQuery, setGlobalQuery] = useState('');
+  const [searchMatches, setSearchMatches] = useState<PluginSearchMatch[]>([]);
+  const [searchBusy, setSearchBusy] = useState(false);
+  const [fnFilter, setFnFilter] = useState('');
 
   // Triage editor state
   const [triageStatus, setTriageStatus] = useState<TriageStatus>('New');
@@ -73,8 +120,7 @@ export const AuditWorkbenchView: React.FC<AuditWorkbenchViewProps> = ({
   const [notes, setNotes] = useState('');
   const [saving, setSaving] = useState(false);
   const [savedNotice, setSavedNotice] = useState(false);
-
-  const highlightRef = useRef<HTMLDivElement | null>(null);
+  const [showRemediation, setShowRemediation] = useState(true);
 
   const availableSlugs = useMemo(() => {
     const set = new Set<string>([
@@ -90,26 +136,70 @@ export const AuditWorkbenchView: React.FC<AuditWorkbenchViewProps> = ({
     return findings.filter((f) => {
       if (selectedSlug && f.slug !== selectedSlug) return false;
       if (toolFilter !== 'ALL' && f.tool !== toolFilter) return false;
+      if (severityFilter !== 'ALL' && f.severity !== severityFilter) return false;
       if (statusFilter !== 'ALL' && f.triage_status !== statusFilter) return false;
       return true;
     });
-  }, [findings, selectedSlug, toolFilter, statusFilter]);
+  }, [findings, selectedSlug, toolFilter, severityFilter, statusFilter]);
 
   const selectedFinding = useMemo(() => {
     return findings.find((f) => f.id === selectedFindingId) || null;
   }, [findings, selectedFindingId]);
 
   const activeSlug = selectedFinding?.slug || selectedSlug || availableSlugs[0] || '';
+  const findingsInSlug = useMemo(() => {
+    return activeSlug ? findings.filter((f) => f.slug === activeSlug) : [];
+  }, [findings, activeSlug]);
+
   const activeCandidates = useMemo(() => {
     return activeSlug ? candidates.filter((c) => c.slug === activeSlug) : [];
   }, [candidates, activeSlug]);
+
   const activeTech = useMemo(() => {
     return activeSlug ? aggregateTechForSlug(candidates, activeSlug) : null;
   }, [candidates, activeSlug]);
+
   const stackPlaybook = useMemo(() => getStackWorkflowPlaybook(activeTech), [activeTech]);
   const filesForSlug = useMemo(() => {
-    return activeSlug ? sources[activeSlug] || [] : [];
-  }, [sources, activeSlug]);
+    const manifest = activeSlug ? sources[activeSlug] || [] : [];
+    return manifest.length >= diskFilesForSlug.length ? manifest : diskFilesForSlug;
+  }, [sources, activeSlug, diskFilesForSlug]);
+
+  const navigateTo = useCallback((file: string, line = 1, pushHistory = true) => {
+    if (!file) return;
+    setActiveFilePath(file);
+    setHighlightLine(Math.max(1, line));
+    if (pushHistory) {
+      setNavHistory((prev) => {
+        const sliced = prev.slice(0, navCursor + 1);
+        const last = sliced[sliced.length - 1];
+        if (last && last.file === file && last.line === line) return sliced;
+        const next = [...sliced, { file, line }].slice(-40);
+        setNavCursor(next.length - 1);
+        return next;
+      });
+    }
+  }, [navCursor]);
+
+  const handleGoBack = () => {
+    if (navCursor <= 0) return;
+    const prevIdx = navCursor - 1;
+    const loc = navHistory[prevIdx];
+    if (loc) {
+      setNavCursor(prevIdx);
+      navigateTo(loc.file, loc.line, false);
+    }
+  };
+
+  const handleGoForward = () => {
+    if (navCursor >= navHistory.length - 1) return;
+    const nextIdx = navCursor + 1;
+    const loc = navHistory[nextIdx];
+    if (loc) {
+      setNavCursor(nextIdx);
+      navigateTo(loc.file, loc.line, false);
+    }
+  };
 
   // Select first finding automatically when filteredFindings or slug changes
   useEffect(() => {
@@ -118,19 +208,16 @@ export const AuditWorkbenchView: React.FC<AuditWorkbenchViewProps> = ({
       if (!stillPresent) {
         const first = filteredFindings[0];
         setSelectedFindingId(first.id);
-        setActiveFilePath(first.file_path);
-        setHighlightLine(first.line || 1);
+        navigateTo(first.file_path, first.line || 1, true);
       }
     } else {
       setSelectedFindingId(null);
       if (filesForSlug.length > 0) {
         const candFile = activeCandidates.find((c) => c.file && filesForSlug.includes(c.file));
         if (candFile) {
-          setActiveFilePath(candFile.file);
-          setHighlightLine(candFile.line || 1);
-        } else {
-          setActiveFilePath((prev) => (prev && filesForSlug.includes(prev) ? prev : filesForSlug[0]));
-          setHighlightLine(1);
+          navigateTo(candFile.file, candFile.line || 1, false);
+        } else if (!activeFilePath || !filesForSlug.includes(activeFilePath)) {
+          navigateTo(filesForSlug[0], 1, false);
         }
       }
     }
@@ -142,10 +229,44 @@ export const AuditWorkbenchView: React.FC<AuditWorkbenchViewProps> = ({
     setTriageStatus(selectedFinding.triage_status);
     setChecklist({ ...selectedFinding.checklist });
     setNotes(selectedFinding.notes || '');
-    setActiveFilePath(selectedFinding.file_path);
-    setHighlightLine(selectedFinding.line || 1);
+    navigateTo(selectedFinding.file_path, selectedFinding.line || 1, true);
     setSavedNotice(false);
   }, [selectedFinding]);
+
+  // Fetch deep attack-surface analysis when activeSlug changes
+  useEffect(() => {
+    if (!activeSlug) {
+      setAnalysis(null);
+      setDiskFilesForSlug([]);
+      return;
+    }
+    let cancelled = false;
+    setAnalysisLoading(true);
+    fetch(`/api/plugins/${encodeURIComponent(activeSlug)}/analyze`)
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data) => {
+        if (cancelled) return;
+        if (data?.analysis) {
+          setAnalysis(data.analysis);
+          if (Array.isArray(data.savedPaths)) setDiskFilesForSlug(data.savedPaths);
+        } else {
+          setAnalysis(null);
+          setDiskFilesForSlug([]);
+        }
+      })
+      .catch(() => {
+        if (!cancelled) {
+          setAnalysis(null);
+          setDiskFilesForSlug([]);
+        }
+      })
+      .finally(() => {
+        if (!cancelled) setAnalysisLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [activeSlug]);
 
   // Load source file from server
   useEffect(() => {
@@ -186,17 +307,30 @@ export const AuditWorkbenchView: React.FC<AuditWorkbenchViewProps> = ({
     };
   }, [activeSlug, activeFilePath]);
 
-  // Auto-scroll highlighted line into view
-  useEffect(() => {
-    if (fileContent && highlightRef.current) {
-      highlightRef.current.scrollIntoView({ block: 'center', behavior: 'auto' });
-    }
-  }, [fileContent, highlightLine, selectedFindingId]);
+  const runCrossFileSearch = useCallback(
+    async (queryText: string) => {
+      if (!activeSlug || !queryText.trim()) return;
+      setGlobalQuery(queryText);
+      setLeftTab('search');
+      setSearchBusy(true);
+      try {
+        const res = await fetch(
+          `/api/sources/${encodeURIComponent(activeSlug)}/search?q=${encodeURIComponent(queryText.trim())}`
+        );
+        const data = await res.json();
+        setSearchMatches(Array.isArray(data?.matches) ? data.matches : []);
+      } catch {
+        setSearchMatches([]);
+      } finally {
+        setSearchBusy(false);
+      }
+    },
+    [activeSlug]
+  );
 
   const handleSelectFinding = (f: NormalizedFinding) => {
     setSelectedFindingId(f.id);
-    setActiveFilePath(f.file_path);
-    setHighlightLine(f.line || 1);
+    navigateTo(f.file_path, f.line || 1, true);
   };
 
   const currentIdx = useMemo(() => {
@@ -211,11 +345,13 @@ export const AuditWorkbenchView: React.FC<AuditWorkbenchViewProps> = ({
     handleSelectFinding(filteredFindings[nextIdx]);
   };
 
-  const handleSave = async (advanceAfter = false) => {
+  const handleSave = async (advanceAfter = false, overrideStatus?: TriageStatus) => {
     if (!selectedFinding) return;
+    const statusToSave = overrideStatus ?? triageStatus;
+    if (overrideStatus) setTriageStatus(overrideStatus);
     setSaving(true);
     try {
-      await onSaveTriage(selectedFinding.id, triageStatus, checklist, notes);
+      await onSaveTriage(selectedFinding.id, statusToSave, checklist, notes);
       setSavedNotice(true);
       if (advanceAfter && currentIdx >= 0 && currentIdx + 1 < filteredFindings.length) {
         handleSelectFinding(filteredFindings[currentIdx + 1]);
@@ -259,9 +395,33 @@ export const AuditWorkbenchView: React.FC<AuditWorkbenchViewProps> = ({
     return () => window.removeEventListener('keydown', onKeyDown);
   });
 
+  // Enclosing function scope for the currently active file + line
+  const enclosingScope = useMemo(() => {
+    if (!analysis || !activeFilePath) return null;
+    const matches = analysis.functions.filter(
+      (fn) => fn.file === activeFilePath && highlightLine >= fn.startLine && highlightLine <= fn.endLine
+    );
+    if (matches.length === 0) return null;
+    return matches.sort((a, b) => (a.endLine - a.startLine) - (b.endLine - b.startLine))[0];
+  }, [analysis, activeFilePath, highlightLine]);
+
+  const remediationGuide = useMemo(() => {
+    return selectedFinding ? getRemediationGuide(selectedFinding.rule_id) : null;
+  }, [selectedFinding]);
+
+  const filteredFunctions = useMemo(() => {
+    if (!analysis) return [];
+    const q = fnFilter.trim().toLowerCase();
+    return analysis.functions.filter((fn) => {
+      if (!q) return true;
+      const full = `${fn.className || ''}::${fn.name} ${fn.file}`.toLowerCase();
+      return full.includes(q);
+    });
+  }, [analysis, fnFilter]);
+
   const handleExportEvidence = async (
     scope: 'single_finding' | 'candidate_plugin',
-    format: 'json' | 'md'
+    format: 'json' | 'md' | 'clipboard'
   ) => {
     if (!activeSlug || exporting) return;
     setExporting(true);
@@ -292,7 +452,11 @@ export const AuditWorkbenchView: React.FC<AuditWorkbenchViewProps> = ({
           : 'candidate-evidence';
       const baseName = `${activeSlug}-${suffix}`.replace(/[^a-zA-Z0-9._-]+/g, '_');
 
-      if (format === 'json') {
+      if (format === 'clipboard') {
+        await navigator.clipboard.writeText(formatEvidenceAsMarkdown(bundle));
+        setCopiedMd(true);
+        setTimeout(() => setCopiedMd(false), 1800);
+      } else if (format === 'json') {
         triggerFileDownload(`${baseName}.json`, JSON.stringify(bundle, null, 2), 'application/json;charset=utf-8;');
       } else {
         triggerFileDownload(`${baseName}.md`, formatEvidenceAsMarkdown(bundle), 'text/markdown;charset=utf-8;');
@@ -302,17 +466,13 @@ export const AuditWorkbenchView: React.FC<AuditWorkbenchViewProps> = ({
     }
   };
 
-  const codeLines = useMemo(() => {
-    return fileContent ? fileContent.split(/\r?\n/) : [];
-  }, [fileContent]);
-
   if (findings.length === 0 && availableSlugs.length === 0) {
     return (
       <div className="flex flex-col items-center justify-center rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 px-6 py-16 text-center">
         <h3 className="text-base font-semibold">Audit Workbench Ready</h3>
         <p className="mt-2 max-w-lg text-sm text-slate-600 dark:text-slate-400">
-          Upload a plugin <code className="font-mono text-xs">.zip</code> archive, paste PHP/JS files, or import structured
-          JSON findings from PHPStan, Psalm, PHPCS, or Semgrep to inspect code line-by-line and track triage checklists.
+          Upload a plugin <code className="font-mono text-xs">.zip</code> archive, paste PHP/JS files, load staged local plugins, or import structured
+          JSON findings from PHPStan, Psalm, PHPCS, or Semgrep to trace entry points and triage code line-by-line.
         </p>
         <div className="mt-6 flex flex-wrap items-center justify-center gap-3">
           <button
@@ -341,12 +501,14 @@ export const AuditWorkbenchView: React.FC<AuditWorkbenchViewProps> = ({
     );
   }
 
+  const activeWpMeta = activeSlug ? wporg[activeSlug] : undefined;
+
   return (
     <div className="space-y-4">
       {/* Filter Bar */}
       <div className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 px-4 py-3">
         <div className="flex flex-wrap items-center gap-3">
-          <div className="flex items-center gap-2">
+          <div className="flex items-center gap-1.5">
             <label htmlFor="wb-slug-select" className="text-xs font-medium text-slate-600 dark:text-slate-400">
               Plugin:
             </label>
@@ -365,7 +527,7 @@ export const AuditWorkbenchView: React.FC<AuditWorkbenchViewProps> = ({
             </select>
           </div>
 
-          <div className="flex items-center gap-2">
+          <div className="flex items-center gap-1.5">
             <label htmlFor="wb-tool-select" className="text-xs font-medium text-slate-600 dark:text-slate-400">
               Tool:
             </label>
@@ -383,7 +545,25 @@ export const AuditWorkbenchView: React.FC<AuditWorkbenchViewProps> = ({
             </select>
           </div>
 
-          <div className="flex items-center gap-2">
+          <div className="flex items-center gap-1.5">
+            <label htmlFor="wb-sev-select" className="text-xs font-medium text-slate-600 dark:text-slate-400">
+              Severity:
+            </label>
+            <select
+              id="wb-sev-select"
+              value={severityFilter}
+              onChange={(e) => setSeverityFilter(e.target.value as 'ALL' | FindingSeverity)}
+              className="rounded-md border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-2.5 py-1.5 text-xs font-mono focus:outline-none"
+            >
+              <option value="ALL">ALL</option>
+              <option value="high">HIGH</option>
+              <option value="medium">MEDIUM</option>
+              <option value="low">LOW</option>
+              <option value="info">INFO</option>
+            </select>
+          </div>
+
+          <div className="flex items-center gap-1.5">
             <label htmlFor="wb-status-select" className="text-xs font-medium text-slate-600 dark:text-slate-400">
               Triage:
             </label>
@@ -401,15 +581,17 @@ export const AuditWorkbenchView: React.FC<AuditWorkbenchViewProps> = ({
               ))}
             </select>
           </div>
-          {(selectedSlug !== '' || toolFilter !== 'ALL' || statusFilter !== 'ALL') && (
+
+          {(selectedSlug !== '' || toolFilter !== 'ALL' || severityFilter !== 'ALL' || statusFilter !== 'ALL') && (
             <button
               type="button"
               onClick={() => {
                 onChangeSelectedSlug('');
                 setToolFilter('ALL');
+                setSeverityFilter('ALL');
                 setStatusFilter('ALL');
               }}
-              className="rounded-md border border-slate-300 dark:border-slate-700 px-2.5 py-1.5 text-xs font-medium text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800"
+              className="rounded-md border border-slate-300 dark:border-slate-700 px-2.5 py-1.5 text-xs font-medium text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800 whitespace-nowrap shrink-0"
             >
               Reset Filters
             </button>
@@ -417,40 +599,71 @@ export const AuditWorkbenchView: React.FC<AuditWorkbenchViewProps> = ({
         </div>
 
         <div className="text-xs font-mono tabular-nums text-slate-600 dark:text-slate-400">
-          Showing {filteredFindings.length} of {findings.length} structured findings · J/K step · Ctrl+S save
+          {filteredFindings.length} / {findings.length} findings · J/K step · Ctrl+F find · Ctrl+S save
         </div>
       </div>
 
-      {/* Candidate Ping Triggers, Stack Playbook & Evidence Export */}
+      {/* Plugin Attack Surface Overview & Evidence Export */}
       {activeSlug && (
         <div className="rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 px-4 py-3 text-xs space-y-2.5">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div className="flex flex-wrap items-center gap-2 font-mono">
-              <span className="font-semibold text-slate-900 dark:text-slate-100">{activeSlug}</span>
-              <span aria-hidden="true">·</span>
-              <span className="font-semibold text-blue-700 dark:text-blue-400">{stackPlaybook.bucket}</span>
-              <span aria-hidden="true">·</span>
-              <span className="text-slate-600 dark:text-slate-400 tabular-nums">
-                {activeTech?.js_file_count ?? 0} JS files
+              <span className="font-semibold text-slate-900 dark:text-slate-100">
+                {analysis?.header?.name || activeSlug}
               </span>
-              {activeTech?.tech_evidence && (
+              {analysis?.header?.version && (
                 <>
                   <span aria-hidden="true">·</span>
-                  <span className="text-slate-500 dark:text-slate-400 truncate max-w-md" title={activeTech.tech_evidence}>
-                    {activeTech.tech_evidence}
+                  <span className="text-slate-600 dark:text-slate-400">v{analysis.header.version}</span>
+                </>
+              )}
+              <span aria-hidden="true">·</span>
+              <span className="font-semibold text-blue-700 dark:text-blue-400">{stackPlaybook.bucket}</span>
+              {activeWpMeta && (
+                <>
+                  <span aria-hidden="true">·</span>
+                  <span
+                    className={
+                      activeWpMeta.status === 'active'
+                        ? 'text-emerald-700 dark:text-emerald-400'
+                        : 'text-red-700 dark:text-red-400'
+                    }
+                  >
+                    WP.org: {activeWpMeta.status}
+                    {typeof activeWpMeta.active_installs === 'number'
+                      ? ` (${activeWpMeta.active_installs.toLocaleString()} installs)`
+                      : ''}
+                  </span>
+                </>
+              )}
+              {analysis && (
+                <>
+                  <span aria-hidden="true">·</span>
+                  <span className="text-slate-600 dark:text-slate-400 tabular-nums">
+                    {analysis.stats.phpFiles} PHP / {analysis.stats.jsFiles} JS · {analysis.stats.entryPointCount} entry points · {analysis.stats.functionCount} functions
                   </span>
                 </>
               )}
             </div>
 
             <div className="flex flex-wrap items-center gap-1.5">
-              {(activeTech?.has_js || (activeTech?.js_sink_count ?? 0) > 0) && toolFilter !== 'js_prescan' && (
+              {onRescanLocalPlugin && filesForSlug.length > 0 && (
                 <button
                   type="button"
-                  onClick={() => setToolFilter('js_prescan')}
-                  className="rounded border border-slate-300 dark:border-slate-700 px-2 py-1 font-mono text-[11px] hover:bg-slate-50 dark:hover:bg-slate-800 whitespace-nowrap shrink-0"
+                  disabled={rescanning}
+                  onClick={async () => {
+                    setRescanning(true);
+                    try {
+                      await onRescanLocalPlugin(activeSlug);
+                    } finally {
+                      setRescanning(false);
+                    }
+                  }}
+                  className="inline-flex items-center gap-1 rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-2.5 py-1 text-[11px] font-medium hover:bg-slate-50 dark:hover:bg-slate-800 disabled:opacity-50 whitespace-nowrap shrink-0"
+                  title="Re-run scope-aware PHP & JS static analyzer on indexed files"
                 >
-                  Focus Non-PHP
+                  <RefreshCw className={`h-3 w-3 ${rescanning ? 'animate-spin' : ''}`} />
+                  {rescanning ? 'Re-Scanning...' : 'Re-Scan Source'}
                 </button>
               )}
               {selectedFinding && (
@@ -458,22 +671,21 @@ export const AuditWorkbenchView: React.FC<AuditWorkbenchViewProps> = ({
                   <button
                     type="button"
                     disabled={exporting}
-                    onClick={() => handleExportEvidence('single_finding', 'md')}
+                    onClick={() => handleExportEvidence('single_finding', 'clipboard')}
                     className="inline-flex items-center gap-1 rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-2.5 py-1 text-[11px] font-medium hover:bg-slate-50 dark:hover:bg-slate-800 disabled:opacity-50 whitespace-nowrap shrink-0"
-                    title="Export selected finding, trigger signals, surrounding code context, and full source as Markdown"
+                    title="Copy selected finding Markdown evidence to clipboard"
                   >
-                    <Download className="h-3 w-3" />
-                    Export Ping (.md)
+                    {copiedMd ? <Check className="h-3 w-3 text-emerald-600" /> : <Copy className="h-3 w-3" />}
+                    {copiedMd ? 'Copied' : 'Copy .md'}
                   </button>
                   <button
                     type="button"
                     disabled={exporting}
-                    onClick={() => handleExportEvidence('single_finding', 'json')}
+                    onClick={() => handleExportEvidence('single_finding', 'md')}
                     className="inline-flex items-center gap-1 rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-2.5 py-1 text-[11px] font-medium hover:bg-slate-50 dark:hover:bg-slate-800 disabled:opacity-50 whitespace-nowrap shrink-0"
-                    title="Export selected finding and source context as structured JSON"
                   >
                     <Download className="h-3 w-3" />
-                    Export Ping (.json)
+                    Export Ping (.md)
                   </button>
                 </>
               )}
@@ -482,253 +694,487 @@ export const AuditWorkbenchView: React.FC<AuditWorkbenchViewProps> = ({
                 disabled={exporting}
                 onClick={() => handleExportEvidence('candidate_plugin', 'md')}
                 className="inline-flex items-center gap-1 rounded bg-slate-900 dark:bg-slate-100 px-2.5 py-1 text-[11px] font-medium text-white dark:text-slate-900 hover:bg-slate-800 dark:hover:bg-slate-200 disabled:opacity-50 whitespace-nowrap shrink-0"
-                title="Export all candidate prescan triggers, all plugin findings, and all flagged source files"
               >
                 <Download className="h-3 w-3" />
-                {exporting ? 'Bundling...' : 'Export All Candidate Evidence (.md)'}
+                {exporting ? 'Bundling...' : 'Export Full Report (.md)'}
               </button>
               <button
                 type="button"
                 disabled={exporting}
                 onClick={() => handleExportEvidence('candidate_plugin', 'json')}
                 className="inline-flex items-center gap-1 rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-2.5 py-1 text-[11px] font-medium hover:bg-slate-50 dark:hover:bg-slate-800 disabled:opacity-50 whitespace-nowrap shrink-0"
-                title="Export full candidate evidence bundle as structured JSON"
               >
                 JSON
               </button>
             </div>
           </div>
 
-          {activeCandidates.length > 0 && (
-            <div className="flex flex-wrap items-center gap-x-4 gap-y-1 rounded border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950/60 px-3 py-1.5 font-mono text-[11px] text-slate-700 dark:text-slate-300">
-              <span>
-                Score: <strong>{Math.max(...activeCandidates.map((c) => c.score))}</strong>
-              </span>
-              <span>
-                Gate:{' '}
-                <strong
-                  className={
-                    activeCandidates.every((c) => !c.high_priv_gate_present)
-                      ? 'text-red-700 dark:text-red-400'
-                      : 'text-slate-700 dark:text-slate-300'
-                  }
-                >
-                  {activeCandidates.every((c) => !c.high_priv_gate_present) ? 'NO ADMIN GATE' : 'Admin Gate Present'}
-                </strong>
-              </span>
-              <span>
-                Categories: <strong>{Array.from(new Set(activeCandidates.map((c) => c.categories).filter(Boolean))).join(', ') || '-'}</strong>
-              </span>
-              <span>
-                Entry Points:{' '}
-                <strong>{Array.from(new Set(activeCandidates.map((c) => c.entry_points).filter(Boolean))).join(', ') || '-'}</strong>
-              </span>
-              <span>
-                HT Sinks:{' '}
-                <strong>{Array.from(new Set(activeCandidates.map((c) => c.high_threat_sinks).filter((v) => v && v !== '-'))).join(', ') || '-'}</strong>
-              </span>
-              <span>
-                SQLi Sinks:{' '}
-                <strong>{Array.from(new Set(activeCandidates.map((c) => c.sqli_sinks).filter((v) => v && v !== '-'))).join(', ') || '-'}</strong>
-              </span>
-              {activeCandidates[0]?.file && (
-                <button
-                  type="button"
-                  onClick={() => {
-                    setActiveFilePath(activeCandidates[0].file);
-                    setHighlightLine(activeCandidates[0].line || 1);
-                  }}
-                  className="underline decoration-dotted underline-offset-2 hover:text-slate-950 dark:hover:text-white"
-                  title="Jump to candidate primary trigger location"
-                >
-                  Trigger: {activeCandidates[0].file}:{activeCandidates[0].line || 1}
-                </button>
+          {/* Attack Surface & Top Risks Summary Line */}
+          {(activeCandidates.length > 0 || (analysis && analysis.topRisks.length > 0)) && (
+            <div className="flex flex-wrap items-center gap-x-4 gap-y-1 rounded border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950/60 px-3 py-2 font-mono text-[11px] text-slate-700 dark:text-slate-300">
+              {activeCandidates.length > 0 && (
+                <>
+                  <span>
+                    Score: <strong>{Math.max(...activeCandidates.map((c) => c.score))}</strong>
+                  </span>
+                  <span>
+                    Ungated Sinks:{' '}
+                    <strong
+                      className={
+                        (analysis?.stats.ungatedFindings ?? 0) > 0
+                          ? 'text-red-700 dark:text-red-400'
+                          : 'text-slate-700 dark:text-slate-300'
+                      }
+                    >
+                      {analysis ? `${analysis.stats.ungatedFindings} / ${analysis.stats.ungatedFindings + analysis.stats.gatedFindings}` : activeCandidates.every((c) => !c.high_priv_gate_present) ? 'NO ADMIN GATE' : 'Gated'}
+                    </strong>
+                  </span>
+                  <span>
+                    Categories:{' '}
+                    <strong>
+                      {Array.from(new Set(activeCandidates.map((c) => c.categories).filter(Boolean))).join(', ') || '-'}
+                    </strong>
+                  </span>
+                </>
               )}
-            </div>
-          )}
-
-          <div className="grid grid-cols-1 gap-2 md:grid-cols-2 text-slate-600 dark:text-slate-400 leading-relaxed">
-            <div>
-              <span className="font-semibold text-slate-800 dark:text-slate-200">Stage 2: </span>
-              {stackPlaybook.stage2Guidance}
-            </div>
-            <div>
-              <span className="font-semibold text-slate-800 dark:text-slate-200">Stage 3 Focus: </span>
-              {stackPlaybook.stage3Guidance}
-            </div>
-          </div>
-          {stackPlaybook.guardrailNote && (
-            <div className="text-[11px] text-amber-700 dark:text-amber-400">
-              Guardrail: {stackPlaybook.guardrailNote}
+              {analysis && analysis.topRisks.length > 0 && (
+                <span className="text-amber-700 dark:text-amber-400">
+                  Leads: {analysis.topRisks.join(' · ')}
+                </span>
+              )}
             </div>
           )}
         </div>
       )}
 
       {/* Split Pane */}
-      <div className="grid grid-cols-1 gap-4 lg:grid-cols-12">
-        {/* Left: Findings List */}
-        <div className="lg:col-span-5 overflow-hidden rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 flex flex-col max-h-[680px]">
-          <div className="border-b border-slate-200 dark:border-slate-800 px-4 py-2.5 text-xs font-semibold text-slate-700 dark:text-slate-300">
-            Normalized Findings
-          </div>
-          <div className="flex-1 overflow-y-auto divide-y divide-slate-200 dark:divide-slate-800">
-            {filteredFindings.length === 0 ? (
-              <div className="px-4 py-10 text-center text-xs text-slate-500 dark:text-slate-400">
-                No structured findings match the selected filters.
-              </div>
-            ) : (
-              filteredFindings.map((f) => {
-                const isSelected = f.id === selectedFindingId;
-                return (
-                  <button
-                    key={f.id}
-                    type="button"
-                    onClick={() => handleSelectFinding(f)}
-                    className={`w-full text-left px-4 py-3 transition-colors ${
-                      isSelected
-                        ? 'bg-slate-100 dark:bg-slate-800/80'
-                        : 'hover:bg-slate-50 dark:hover:bg-slate-800/40'
-                    }`}
-                  >
-                    <div className="flex items-center justify-between gap-2 text-xs font-mono">
-                      <div className="flex items-center gap-1.5 truncate">
-                        <span
-                          className={
-                            f.severity === 'high'
-                              ? 'font-semibold text-red-700 dark:text-red-400'
-                              : f.severity === 'medium'
-                                ? 'font-semibold text-amber-700 dark:text-amber-400'
-                                : 'text-slate-600 dark:text-slate-400'
-                          }
-                        >
-                          {f.severity.toUpperCase()}
-                        </span>
-                        <span aria-hidden="true">·</span>
-                        <span className="text-slate-700 dark:text-slate-300">{f.tool}</span>
-                        <span aria-hidden="true">·</span>
-                        <span className="text-slate-500 dark:text-slate-400 truncate">{f.slug}</span>
-                      </div>
-                      <span
-                        className={
-                          f.triage_status === 'Confirmed' || f.triage_status === 'Reported'
-                            ? 'font-semibold text-emerald-700 dark:text-emerald-400 shrink-0'
-                            : f.triage_status === 'False Positive'
-                              ? 'text-slate-400 shrink-0'
-                              : 'text-slate-600 dark:text-slate-300 shrink-0'
-                        }
-                      >
-                        {f.triage_status}
-                      </span>
-                    </div>
-                    <div className="mt-1 text-xs font-mono text-slate-800 dark:text-slate-200 truncate">
-                      {f.file_path}:{f.line}
-                    </div>
-                    <div className="mt-1 text-xs text-slate-600 dark:text-slate-400 line-clamp-2">
-                      <span className="font-mono text-slate-500 dark:text-slate-400">[{f.rule_id}]</span> {f.message}
-                    </div>
-                  </button>
-                );
-              })
-            )}
-          </div>
-        </div>
-
-        {/* Right: Code Viewer + Triage Controls */}
-        <div className="lg:col-span-7 flex flex-col gap-4">
-          <div className="overflow-hidden rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 flex flex-col h-[410px]">
-            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-200 dark:border-slate-800 px-4 py-2.5">
-              <div className="flex items-center gap-2 text-xs font-mono text-slate-700 dark:text-slate-300 min-w-0">
-                <Code2 className="h-4 w-4 text-slate-500 shrink-0" />
-                <span className="font-semibold truncate">{activeSlug || 'No plugin selected'}</span>
-                {activeFilePath && (
-                  <>
-                    <span aria-hidden="true">/</span>
-                    <span className="truncate">{activeFilePath}</span>
-                    {highlightLine > 0 && <span className="text-slate-500">:{highlightLine}</span>}
-                  </>
-                )}
-              </div>
-
-              {filesForSlug.length > 0 && (
-                <select
-                  aria-label="Indexed source files"
-                  value={activeFilePath}
-                  onChange={(e) => {
-                    setActiveFilePath(e.target.value);
-                    setHighlightLine(1);
-                  }}
-                  className="max-w-[260px] rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-2 py-1 text-xs font-mono focus:outline-none"
-                >
-                  {filesForSlug.map((fp) => (
-                    <option key={fp} value={fp}>
-                      {fp}
-                    </option>
-                  ))}
-                </select>
-              )}
+      <div className="grid grid-cols-1 gap-4 lg:grid-cols-12 items-start">
+        {/* Left: Segmented Findings / Entry Points / Functions / Cross-File Search */}
+        <div className="lg:col-span-5 overflow-hidden rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 flex flex-col h-[780px]">
+          <div className="border-b border-slate-200 dark:border-slate-800 px-3 py-2 flex items-center justify-between gap-2 bg-slate-50/70 dark:bg-slate-950/60">
+            <div className="inline-flex items-center gap-1 rounded-md bg-slate-200/70 dark:bg-slate-800 p-0.5 text-[11px] font-medium">
+              <button
+                type="button"
+                onClick={() => setLeftTab('findings')}
+                className={`px-2.5 py-1 rounded transition-colors whitespace-nowrap shrink-0 ${
+                  leftTab === 'findings'
+                    ? 'bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 shadow-xs'
+                    : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-100'
+                }`}
+              >
+                Findings ({filteredFindings.length})
+              </button>
+              <button
+                type="button"
+                onClick={() => setLeftTab('entrypoints')}
+                className={`px-2.5 py-1 rounded transition-colors whitespace-nowrap shrink-0 ${
+                  leftTab === 'entrypoints'
+                    ? 'bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 shadow-xs'
+                    : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-100'
+                }`}
+              >
+                Entry Points ({analysis?.entryPoints.length ?? 0})
+              </button>
+              <button
+                type="button"
+                onClick={() => setLeftTab('functions')}
+                className={`px-2.5 py-1 rounded transition-colors whitespace-nowrap shrink-0 ${
+                  leftTab === 'functions'
+                    ? 'bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 shadow-xs'
+                    : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-100'
+                }`}
+              >
+                Functions ({analysis?.functions.length ?? 0})
+              </button>
+              <button
+                type="button"
+                onClick={() => setLeftTab('search')}
+                className={`px-2.5 py-1 rounded transition-colors whitespace-nowrap shrink-0 ${
+                  leftTab === 'search'
+                    ? 'bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 shadow-xs'
+                    : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-100'
+                }`}
+              >
+                Search
+              </button>
             </div>
+          </div>
 
-            <div className="flex-1 overflow-auto bg-slate-50 dark:bg-slate-950 font-mono text-xs leading-5">
-              {fileLoading ? (
-                <div className="p-6 text-slate-500">Loading source file...</div>
-              ) : fileContent !== null ? (
-                <div className="min-w-max py-2">
-                  {codeLines.map((lineText, idx) => {
-                    const lineNumber = idx + 1;
-                    const isHighlighted = lineNumber === highlightLine;
-                    return (
-                      <div
-                        key={lineNumber}
-                        ref={isHighlighted ? highlightRef : undefined}
-                        className={`flex px-3 ${
-                          isHighlighted
-                            ? 'bg-amber-200/70 dark:bg-amber-900/40 text-slate-950 dark:text-amber-100'
-                            : 'text-slate-800 dark:text-slate-200'
-                        }`}
-                      >
-                        <span className="w-12 shrink-0 select-none pr-3 text-right text-slate-400 dark:text-slate-600 tabular-nums">
-                          {lineNumber}
-                        </span>
-                        <code className="whitespace-pre">{lineText || ' '}</code>
-                      </div>
-                    );
-                  })}
+          {leftTab === 'findings' && (
+            <div className="flex-1 overflow-y-auto divide-y divide-slate-200 dark:divide-slate-800">
+              {filteredFindings.length === 0 ? (
+                <div className="px-4 py-10 text-center text-xs text-slate-500 dark:text-slate-400">
+                  No structured findings match the selected filters.
                 </div>
               ) : (
-                <div className="p-6 space-y-2 text-xs text-slate-600 dark:text-slate-400">
-                  <div className="flex items-center gap-2 font-semibold text-slate-800 dark:text-slate-200">
-                    <FileText className="h-4 w-4" />
-                    Source preview unavailable on disk
-                  </div>
-                  <p>{fileError || 'Upload the plugin ZIP or PHP/JS source file to inspect full lines here.'}</p>
-                  {selectedFinding?.snippet && (
-                    <div className="mt-3 rounded border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-3 font-mono text-slate-800 dark:text-slate-200 whitespace-pre-wrap">
-                      {selectedFinding.snippet}
+                filteredFindings.map((f) => {
+                  const isSelected = f.id === selectedFindingId;
+                  return (
+                    <button
+                      key={f.id}
+                      type="button"
+                      onClick={() => handleSelectFinding(f)}
+                      className={`w-full text-left px-4 py-3 transition-colors ${
+                        isSelected
+                          ? 'bg-slate-100 dark:bg-slate-800/80'
+                          : 'hover:bg-slate-50 dark:hover:bg-slate-800/40'
+                      }`}
+                    >
+                      <div className="flex items-center justify-between gap-2 text-xs font-mono">
+                        <div className="flex items-center gap-1.5 truncate">
+                          <span
+                            className={
+                              f.severity === 'high'
+                                ? 'font-semibold text-red-700 dark:text-red-400'
+                                : f.severity === 'medium'
+                                  ? 'font-semibold text-amber-700 dark:text-amber-400'
+                                  : 'text-slate-600 dark:text-slate-400'
+                            }
+                          >
+                            {f.severity.toUpperCase()}
+                          </span>
+                          <span aria-hidden="true">·</span>
+                          <span className="text-slate-700 dark:text-slate-300">{f.tool}</span>
+                          <span aria-hidden="true">·</span>
+                          <span className="text-slate-500 dark:text-slate-400 truncate">{f.slug}</span>
+                        </div>
+                        <span
+                          className={
+                            f.triage_status === 'Confirmed' || f.triage_status === 'Reported'
+                              ? 'font-semibold text-emerald-700 dark:text-emerald-400 shrink-0'
+                              : f.triage_status === 'False Positive'
+                                ? 'text-slate-400 shrink-0'
+                                : 'text-slate-600 dark:text-slate-300 shrink-0'
+                          }
+                        >
+                          {f.triage_status}
+                        </span>
+                      </div>
+                      <div className="mt-1 text-xs font-mono text-slate-800 dark:text-slate-200 truncate">
+                        {f.file_path}:{f.line}
+                      </div>
+                      <div className="mt-1 text-xs text-slate-600 dark:text-slate-400 line-clamp-2">
+                        <span className="font-mono text-slate-500 dark:text-slate-400">[{f.rule_id}]</span> {f.message}
+                      </div>
+                    </button>
+                  );
+                })
+              )}
+            </div>
+          )}
+
+          {leftTab === 'entrypoints' && (
+            <div className="flex-1 overflow-y-auto divide-y divide-slate-200 dark:divide-slate-800">
+              {analysisLoading ? (
+                <div className="px-4 py-10 text-center text-xs text-slate-500">Mapping hooks &amp; endpoints...</div>
+              ) : !analysis || analysis.entryPoints.length === 0 ? (
+                <div className="px-4 py-10 text-center text-xs text-slate-500">
+                  No WordPress hooks, REST routes, shortcodes, or blocks indexed for this plugin.
+                </div>
+              ) : (
+                analysis.entryPoints.map((ep) => (
+                  <div key={ep.id} className="px-4 py-3 hover:bg-slate-50 dark:hover:bg-slate-800/40 space-y-1">
+                    <div className="flex items-center justify-between gap-2 text-xs font-mono">
+                      <span className="font-semibold text-slate-900 dark:text-slate-100 truncate">
+                        {ep.hookOrRoute}
+                      </span>
+                      <span
+                        className={`shrink-0 font-semibold ${
+                          ep.authStatus === 'unauthenticated' || ep.authStatus === 'open_rest'
+                            ? 'text-red-700 dark:text-red-400'
+                            : ep.authStatus === 'missing_gate'
+                              ? 'text-amber-700 dark:text-amber-400'
+                              : ep.authStatus === 'gated'
+                                ? 'text-emerald-700 dark:text-emerald-400'
+                                : 'text-slate-500'
+                        }`}
+                      >
+                        {ep.authStatus === 'unauthenticated'
+                          ? 'UNAUTH'
+                          : ep.authStatus === 'open_rest'
+                            ? 'OPEN REST'
+                            : ep.authStatus === 'missing_gate'
+                              ? 'NO CAP GATE'
+                              : ep.authStatus === 'gated'
+                                ? `GATED (${ep.capability || 'cap'})`
+                                : 'CHECK'}
+                      </span>
                     </div>
-                  )}
+                    <div className="flex items-center justify-between gap-2 text-[11px] font-mono text-slate-500 dark:text-slate-400">
+                      <span className="truncate">
+                        {ep.kind} · cb: {ep.callback} {ep.nonceChecked ? '· Nonce OK' : ''}
+                      </span>
+                      <div className="flex items-center gap-2 shrink-0">
+                        <button
+                          type="button"
+                          onClick={() => navigateTo(ep.file, ep.line, true)}
+                          className="text-blue-600 dark:text-blue-400 hover:underline"
+                        >
+                          {ep.file}:{ep.line}
+                        </button>
+                        {ep.callback && !ep.callback.startsWith('<') && (
+                          <button
+                            type="button"
+                            onClick={() => void runCrossFileSearch(ep.callback.split('::').pop() || ep.callback)}
+                            className="text-slate-600 dark:text-slate-300 hover:underline"
+                          >
+                            Trace
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                    <div className="text-[11px] text-slate-600 dark:text-slate-400">{ep.notes}</div>
+                  </div>
+                ))
+              )}
+            </div>
+          )}
+
+          {leftTab === 'functions' && (
+            <div className="flex-1 flex flex-col min-h-0">
+              <div className="p-2.5 border-b border-slate-200 dark:border-slate-800">
+                <input
+                  type="text"
+                  value={fnFilter}
+                  onChange={(e) => setFnFilter(e.target.value)}
+                  placeholder="Filter PHP function or class name..."
+                  className="w-full rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-2.5 py-1.5 text-xs font-mono focus:outline-none"
+                />
+              </div>
+              <div className="flex-1 overflow-y-auto divide-y divide-slate-200 dark:divide-slate-800">
+                {filteredFunctions.length === 0 ? (
+                  <div className="px-4 py-10 text-center text-xs text-slate-500">
+                    No matching PHP functions indexed.
+                  </div>
+                ) : (
+                  filteredFunctions.map((fn, idx) => (
+                    <button
+                      key={`${fn.file}-${fn.startLine}-${idx}`}
+                      type="button"
+                      onClick={() => navigateTo(fn.file, fn.startLine, true)}
+                      className="w-full text-left px-4 py-2.5 hover:bg-slate-50 dark:hover:bg-slate-800/40 space-y-1"
+                    >
+                      <div className="flex items-center justify-between gap-2 text-xs font-mono">
+                        <span className="font-semibold text-slate-900 dark:text-slate-100 truncate">
+                          {fn.className ? `${fn.className}::` : ''}
+                          {fn.name}()
+                        </span>
+                        <span className="tabular-nums text-[11px] text-slate-500 shrink-0">
+                          L{fn.startLine}–{fn.endLine}
+                        </span>
+                      </div>
+                      <div className="flex flex-wrap items-center gap-2 text-[11px] font-mono">
+                        <span className="text-slate-500 truncate max-w-[180px]">{fn.file}</span>
+                        <span aria-hidden="true">·</span>
+                        <span className={fn.hasCapCheck ? 'text-emerald-700 dark:text-emerald-400' : 'text-slate-400'}>
+                          {fn.hasCapCheck ? `Cap: ${fn.capability || 'yes'}` : 'No Cap'}
+                        </span>
+                        <span aria-hidden="true">·</span>
+                        <span className={fn.hasNonceCheck ? 'text-emerald-700 dark:text-emerald-400' : 'text-slate-400'}>
+                          {fn.hasNonceCheck ? 'Nonce' : 'No Nonce'}
+                        </span>
+                        {fn.hasSuperglobal && (
+                          <>
+                            <span aria-hidden="true">·</span>
+                            <span className="font-semibold text-amber-700 dark:text-amber-400">Reads Input</span>
+                          </>
+                        )}
+                        {fn.isAdminOnlyWarning && (
+                          <>
+                            <span aria-hidden="true">·</span>
+                            <span className="font-semibold text-red-700 dark:text-red-400">is_admin() Trap</span>
+                          </>
+                        )}
+                      </div>
+                    </button>
+                  ))
+                )}
+              </div>
+            </div>
+          )}
+
+          {leftTab === 'search' && (
+            <div className="flex-1 flex flex-col min-h-0">
+              <form
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  void runCrossFileSearch(globalQuery);
+                }}
+                className="p-2.5 border-b border-slate-200 dark:border-slate-800 flex items-center gap-2"
+              >
+                <div className="relative flex-1">
+                  <Search className="pointer-events-none absolute left-2.5 top-2 h-3.5 w-3.5 text-slate-400" />
+                  <input
+                    type="text"
+                    value={globalQuery}
+                    onChange={(e) => setGlobalQuery(e.target.value)}
+                    placeholder="Search across all plugin files (e.g. $_POST, wp_ajax, $wpdb)..."
+                    className="w-full rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 pl-8 pr-2.5 py-1.5 text-xs font-mono focus:outline-none"
+                  />
+                </div>
+                <button
+                  type="submit"
+                  disabled={searchBusy || !globalQuery.trim()}
+                  className="rounded bg-slate-900 dark:bg-slate-100 px-3 py-1.5 text-xs font-medium text-white dark:text-slate-900 disabled:opacity-50"
+                >
+                  {searchBusy ? '...' : 'Go'}
+                </button>
+              </form>
+              <div className="px-3 py-1.5 border-b border-slate-200 dark:border-slate-800 flex flex-wrap items-center gap-2 text-[11px] font-mono text-slate-500">
+                <span>Quick:</span>
+                {['$_POST', '$_GET', 'wp_ajax_', 'current_user_can', '$wpdb->'].map((preset) => (
+                  <button
+                    key={preset}
+                    type="button"
+                    onClick={() => void runCrossFileSearch(preset)}
+                    className="hover:text-slate-900 dark:hover:text-slate-100 underline decoration-dotted"
+                  >
+                    {preset}
+                  </button>
+                ))}
+              </div>
+              <div className="flex-1 overflow-y-auto divide-y divide-slate-200 dark:divide-slate-800">
+                {searchBusy ? (
+                  <div className="px-4 py-10 text-center text-xs text-slate-500">Searching codebase...</div>
+                ) : searchMatches.length === 0 ? (
+                  <div className="px-4 py-10 text-center text-xs text-slate-500">
+                    {globalQuery ? 'No matches found.' : 'Enter a symbol, superglobal, or hook name to search across all indexed plugin files.'}
+                  </div>
+                ) : (
+                  searchMatches.map((m, i) => (
+                    <button
+                      key={`${m.file}-${m.line}-${i}`}
+                      type="button"
+                      onClick={() => navigateTo(m.file, m.line, true)}
+                      className="w-full text-left px-4 py-2.5 hover:bg-slate-50 dark:hover:bg-slate-800/40 space-y-1"
+                    >
+                      <div className="text-xs font-mono text-blue-600 dark:text-blue-400">
+                        {m.file}:{m.line}
+                      </div>
+                      <div className="text-[11px] font-mono text-slate-700 dark:text-slate-300 truncate">
+                        {m.preview}
+                      </div>
+                    </button>
+                  ))
+                )}
+              </div>
+            </div>
+          )}
+        </div>
+
+        {/* Right: Scope Context + Code Viewer + Triage/Remediation */}
+        <div className="lg:col-span-7 flex flex-col gap-3">
+          {/* Enclosing Function Scope Bar */}
+          {activeFilePath && (
+            <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 px-3.5 py-2 text-[11px] font-mono">
+              {enclosingScope ? (
+                <>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="text-slate-500">Scope:</span>
+                    <button
+                      type="button"
+                      onClick={() => navigateTo(enclosingScope.file, enclosingScope.startLine, true)}
+                      className="font-semibold text-slate-900 dark:text-slate-100 hover:underline"
+                    >
+                      {enclosingScope.className ? `${enclosingScope.className}::` : ''}
+                      {enclosingScope.name}() L{enclosingScope.startLine}–{enclosingScope.endLine}
+                    </button>
+                    <span aria-hidden="true">·</span>
+                    <span
+                      className={
+                        enclosingScope.hasCapCheck
+                          ? 'text-emerald-700 dark:text-emerald-400 font-semibold'
+                          : 'text-red-700 dark:text-red-400 font-semibold'
+                      }
+                    >
+                      {enclosingScope.hasCapCheck
+                        ? `Cap: ${enclosingScope.capability || 'present'}`
+                        : enclosingScope.isAdminOnlyWarning
+                          ? 'Cap: MISSING (only is_admin()!)'
+                          : 'Cap: MISSING'}
+                    </span>
+                    <span aria-hidden="true">·</span>
+                    <span
+                      className={
+                        enclosingScope.hasNonceCheck
+                          ? 'text-emerald-700 dark:text-emerald-400 font-semibold'
+                          : 'text-amber-700 dark:text-amber-400'
+                      }
+                    >
+                      Nonce: {enclosingScope.hasNonceCheck ? 'Present' : 'Missing'}
+                    </span>
+                    {enclosingScope.hasSuperglobal && (
+                      <>
+                        <span aria-hidden="true">·</span>
+                        <span className="text-amber-700 dark:text-amber-400 font-semibold">User Input in Scope</span>
+                      </>
+                    )}
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => void runCrossFileSearch(enclosingScope.name)}
+                    className="text-blue-600 dark:text-blue-400 hover:underline shrink-0"
+                  >
+                    Find Callers
+                  </button>
+                </>
+              ) : (
+                <div className="text-slate-500">
+                  Top-level / non-PHP scope ({activeFilePath}:{highlightLine}) · Double-click any symbol in code to trace across plugin
                 </div>
               )}
             </div>
-          </div>
+          )}
 
-          {/* Triage & Verification Panel */}
+          <CodeViewer
+            slug={activeSlug}
+            files={filesForSlug}
+            activeFilePath={activeFilePath}
+            highlightLine={highlightLine}
+            fileContent={fileContent}
+            fileLoading={fileLoading}
+            fileError={fileError}
+            findingsInSlug={findingsInSlug}
+            selectedFindingId={selectedFindingId}
+            canGoBack={navCursor > 0}
+            canGoForward={navCursor < navHistory.length - 1}
+            onGoBack={handleGoBack}
+            onGoForward={handleGoForward}
+            onSelectFile={(fp, ln) => navigateTo(fp, ln || 1, true)}
+            onSelectFinding={handleSelectFinding}
+            onTraceSymbol={(sym) => void runCrossFileSearch(sym)}
+          />
+
+          {/* Triage, Checklist & Remediation Panel */}
           <div className="rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-4 space-y-3">
             {selectedFinding ? (
               <>
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <div className="text-xs font-semibold text-slate-800 dark:text-slate-200">
-                    Triage &amp; Verification Checklist — <span className="font-mono">{selectedFinding.rule_id}</span>
+                    Triage &amp; Verification — <span className="font-mono">{selectedFinding.rule_id}</span>
                   </div>
-                  <div className="flex items-center gap-2">
-                    <label htmlFor="triage-status-edit" className="text-xs text-slate-600 dark:text-slate-400">
-                      Status:
-                    </label>
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <button
+                      type="button"
+                      disabled={saving}
+                      onClick={() => void handleSave(true, 'Confirmed')}
+                      className="rounded border border-emerald-300 dark:border-emerald-800 px-2 py-1 text-[11px] font-medium text-emerald-700 dark:text-emerald-400 hover:bg-emerald-50 dark:hover:bg-emerald-950/30 disabled:opacity-50"
+                    >
+                      Confirm &amp; Next
+                    </button>
+                    <button
+                      type="button"
+                      disabled={saving}
+                      onClick={() => void handleSave(true, 'False Positive')}
+                      className="rounded border border-slate-300 dark:border-slate-700 px-2 py-1 text-[11px] font-medium text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-50"
+                    >
+                      False Positive
+                    </button>
                     <select
-                      id="triage-status-edit"
+                      aria-label="Triage status"
                       value={triageStatus}
                       onChange={(e) => setTriageStatus(e.target.value as TriageStatus)}
-                      className="rounded-md border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-2.5 py-1 text-xs focus:outline-none"
+                      className="rounded-md border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-2 py-1 text-xs focus:outline-none"
                     >
                       {TRIAGE_STATUSES.map((st) => (
                         <option key={st} value={st}>
@@ -739,9 +1185,9 @@ export const AuditWorkbenchView: React.FC<AuditWorkbenchViewProps> = ({
                   </div>
                 </div>
 
-                <p className="text-xs text-slate-600 dark:text-slate-400">{selectedFinding.message}</p>
+                <p className="text-xs text-slate-700 dark:text-slate-300">{selectedFinding.message}</p>
 
-                <div className="flex flex-wrap items-center gap-5 pt-1 text-xs text-slate-700 dark:text-slate-300">
+                <div className="flex flex-wrap items-center gap-4 pt-1 text-xs text-slate-700 dark:text-slate-300">
                   <label className="flex items-center gap-1.5 cursor-pointer select-none">
                     <input
                       type="checkbox"
@@ -777,12 +1223,42 @@ export const AuditWorkbenchView: React.FC<AuditWorkbenchViewProps> = ({
                 </div>
 
                 <textarea
-                  rows={3}
+                  rows={2}
                   value={notes}
                   onChange={(e) => setNotes(e.target.value)}
                   placeholder="Researcher trace notes (e.g., wp_ajax_nopriv hook reachable by unauthenticated user, $wpdb->query interpolates $_POST['id'])..."
                   className="w-full rounded-md border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-xs focus:outline-none focus:ring-2 focus:ring-slate-900 dark:focus:ring-slate-400"
                 />
+
+                {remediationGuide && (
+                  <div className="rounded border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950/60 px-3 py-2.5 text-xs space-y-1.5">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="inline-flex items-center gap-1.5 font-semibold text-slate-800 dark:text-slate-200">
+                        <ShieldAlert className="h-3.5 w-3.5 text-slate-500" />
+                        {remediationGuide.title} ({remediationGuide.cwe})
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => setShowRemediation((v) => !v)}
+                        className="text-[11px] font-medium text-blue-600 dark:text-blue-400 hover:underline"
+                      >
+                        {showRemediation ? 'Hide Guide' : 'Show Guide'}
+                      </button>
+                    </div>
+                    {showRemediation && (
+                      <div className="space-y-1.5 text-[11px] text-slate-600 dark:text-slate-400 leading-relaxed">
+                        <ul className="list-disc pl-4 space-y-0.5">
+                          {remediationGuide.verificationSteps.map((step, i) => (
+                            <li key={i}>{step}</li>
+                          ))}
+                        </ul>
+                        <div className="pt-1 font-mono text-slate-800 dark:text-slate-200">
+                          Remediation: {remediationGuide.remediation}
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                )}
 
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <div className="text-xs text-slate-500 font-mono">
@@ -819,7 +1295,7 @@ export const AuditWorkbenchView: React.FC<AuditWorkbenchViewProps> = ({
                     <button
                       type="button"
                       disabled={saving}
-                      onClick={() => handleSave(false)}
+                      onClick={() => void handleSave(false)}
                       className="inline-flex items-center gap-1.5 rounded-md border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-1.5 text-xs font-medium hover:bg-slate-50 dark:hover:bg-slate-800 disabled:opacity-50"
                     >
                       <Save className="h-3.5 w-3.5" />
@@ -828,7 +1304,7 @@ export const AuditWorkbenchView: React.FC<AuditWorkbenchViewProps> = ({
                     <button
                       type="button"
                       disabled={saving}
-                      onClick={() => handleSave(true)}
+                      onClick={() => void handleSave(true)}
                       className="inline-flex items-center gap-1.5 rounded-md bg-slate-900 dark:bg-slate-100 px-3.5 py-1.5 text-xs font-medium text-white dark:text-slate-900 hover:bg-slate-800 dark:hover:bg-slate-200 disabled:opacity-50"
                     >
                       Save &amp; Next
@@ -838,7 +1314,7 @@ export const AuditWorkbenchView: React.FC<AuditWorkbenchViewProps> = ({
               </>
             ) : (
               <div className="text-xs text-slate-500 dark:text-slate-400">
-                Select a finding from the list on the left to review source context and record triage notes.
+                Select a finding from the list on the left to inspect enclosing scope, verification checklist, and remediation notes.
               </div>
             )}
           </div>

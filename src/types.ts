@@ -103,3 +103,79 @@ export interface ConsoleLogEntry {
   message: string;
   level: 'info' | 'warn' | 'error' | 'success';
 }
+
+export interface PluginHeaderMeta {
+  name?: string;
+  version?: string;
+  author?: string;
+  requiresPhp?: string;
+  requiresWp?: string;
+  textDomain?: string;
+  mainFile?: string;
+}
+
+export interface PluginEntryPoint {
+  id: string;
+  kind:
+    | 'wp_ajax_nopriv'
+    | 'wp_ajax'
+    | 'admin_post_nopriv'
+    | 'admin_post'
+    | 'rest_route'
+    | 'shortcode'
+    | 'lifecycle_hook'
+    | 'gutenberg_block';
+  hookOrRoute: string;
+  callback: string;
+  file: string;
+  line: number;
+  authStatus: 'unauthenticated' | 'open_rest' | 'gated' | 'missing_gate' | 'unknown';
+  capability?: string;
+  nonceChecked: boolean;
+  notes: string;
+}
+
+export interface PluginFunctionScope {
+  name: string;
+  className?: string;
+  file: string;
+  startLine: number;
+  endLine: number;
+  hasCapCheck: boolean;
+  capability?: string;
+  hasNonceCheck: boolean;
+  hasSuperglobal: boolean;
+  isAdminOnlyWarning: boolean;
+}
+
+export interface PluginAnalysisResult {
+  slug: string;
+  header: PluginHeaderMeta;
+  stats: {
+    totalFiles: number;
+    phpFiles: number;
+    jsFiles: number;
+    totalLines: number;
+    functionCount: number;
+    entryPointCount: number;
+    unauthenticatedEntryPoints: number;
+    gatedFindings: number;
+    ungatedFindings: number;
+  };
+  entryPoints: PluginEntryPoint[];
+  functions: PluginFunctionScope[];
+  topRisks: string[];
+}
+
+export interface PluginSearchMatch {
+  file: string;
+  line: number;
+  column: number;
+  preview: string;
+}
+
+export interface LocalStagedPlugin {
+  slug: string;
+  fileCount: number;
+}
+
