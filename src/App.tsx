@@ -208,6 +208,36 @@ export default function App() {
     appendLog('upload-source', msg, 'success');
   };
 
+  const handleRescanLocalPlugin = async (slug: string) => {
+    if (!user) throw new Error('Sign in required.');
+    const res = await fetch('/api/plugins/scan-local', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ slug }),
+    });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error || 'Failed to re-scan plugin source');
+
+    const nextState = await persistCandidatesAndFindings(
+      user.uid,
+      [data.candidate],
+      data.findings || [],
+      workspaceRef.current,
+      {
+        sourceSlug: data.slug,
+        sourcePaths: data.savedPaths || [],
+        replaceFindingScopes: [
+          { slug: data.slug, tool: 'pyprescan' },
+          { slug: data.slug, tool: 'js_prescan' },
+        ],
+      }
+    );
+    commitWorkspace(nextState);
+    const msg = `Re-scanned ${data.slug}: ${data.filesIndexed} files checked, ${data.findingsCount} static findings.`;
+    setBanner({ kind: 'info', message: msg });
+    appendLog('rescan-source', msg, 'success');
+  };
+
   const handleStartBatchScan = (targets: FolderPluginItem[]) => {
     if (!user || targets.length === 0 || batchProgress?.running) return;
     stopBatchRef.current = false;
@@ -747,6 +777,7 @@ export default function App() {
                 onChangeSelectedSlug={setSelectedSlug}
                 onSaveTriage={handleSaveTriage}
                 onOpenImport={handleOpenImport}
+                onRescanLocalPlugin={handleRescanLocalPlugin}
               />
             )}
 
